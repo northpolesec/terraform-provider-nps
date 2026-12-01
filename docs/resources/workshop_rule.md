@@ -36,6 +36,9 @@ resource "nps_workshop_rule" "yes" {
   policy     = "BLOCKLIST"
   tag        = "global"
 
+  custom_url                = "https://example.com/request-access"
+  event_detail_button_label = "Request access"
+
   affected_host_threshold {
     days       = 30
     host_count = 50
@@ -61,6 +64,7 @@ resource "nps_workshop_rule" "yes" {
 - `comment` (String) A comment to add to this rule. Will be displayed in the Workshop UI.
 - `custom_msg` (String) A custom message to display to the user when this rule causes Santa to block the execution.
 - `custom_url` (String) A custom URL to redirect the user to when this rule causes Santa to block the execution. Setting a custom URL will override the `EventDetailURL` used by the Open button.
+- `event_detail_button_label` (String) A custom label for the Open button in the Santa UI, used for block rules. At most 48 characters.
 - `seatbelt_policy` (String) The seatbelt policy to apply when running the targeted process under `santactl sandbox`. Required when the policy is set to `SEATBELT`, or when the policy is `CEL` and the CEL expression can return `SEATBELT`.
 
 ### Read-Only

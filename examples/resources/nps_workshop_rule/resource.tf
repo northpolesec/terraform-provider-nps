@@ -15,6 +15,9 @@ resource "nps_workshop_rule" "yes" {
   policy     = "BLOCKLIST"
   tag        = "global"
 
+  custom_url                = "https://example.com/request-access"
+  event_detail_button_label = "Request access"
+
   affected_host_threshold {
     days       = 30
     host_count = 50
