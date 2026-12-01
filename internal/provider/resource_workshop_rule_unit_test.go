@@ -100,15 +100,21 @@ func TestRuleButtonLabelLength(t *testing.T) {
 	(&RuleResource{}).Schema(ctx, resource.SchemaRequest{}, &resp)
 	attr := resp.Schema.Attributes["event_detail_button_label"].(schema.StringAttribute)
 	for _, tc := range []struct {
-		length    int
+		label     string
 		wantError bool
-	}{{48, false}, {49, true}} {
+	}{
+		{strings.Repeat("a", 48), false},
+		{strings.Repeat("a", 49), true},
+		{"", true},
+		{strings.Repeat("é", 48), false},
+		{strings.Repeat("é", 49), true},
+	} {
 		var result validator.StringResponse
 		for _, v := range attr.Validators {
-			v.ValidateString(ctx, validator.StringRequest{ConfigValue: types.StringValue(strings.Repeat("a", tc.length))}, &result)
+			v.ValidateString(ctx, validator.StringRequest{ConfigValue: types.StringValue(tc.label)}, &result)
 		}
 		if got := result.Diagnostics.HasError(); got != tc.wantError {
-			t.Errorf("%d-character button label validation error = %v, want %v", tc.length, got, tc.wantError)
+			t.Errorf("button label %q validation error = %v, want %v", tc.label, got, tc.wantError)
 		}
 	}
 }

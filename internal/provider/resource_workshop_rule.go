@@ -261,7 +261,7 @@ func (r *RuleResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				Description:         "A custom label for the Open button in the Santa UI, used for block rules. At most 48 characters.",
 				MarkdownDescription: "A custom label for the Open button in the Santa UI, used for block rules. At most 48 characters.",
 				Optional:            true,
-				Validators:          []validator.String{stringvalidator.LengthAtMost(celFallbackButtonLabelMaxLen)},
+				Validators:          []validator.String{stringvalidator.UTF8LengthBetween(1, celFallbackButtonLabelMaxLen)},
 			},
 
 			// Computed value, returned from Create. The ID changes on every

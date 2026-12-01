@@ -340,7 +340,7 @@ func (r *SyncSettingsResource) Schema(ctx context.Context, req resource.SchemaRe
 							Validators: []validator.String{
 								// Mirrors the proto's max_len, so an over-long label
 								// fails the plan instead of the apply.
-								stringvalidator.LengthAtMost(celFallbackButtonLabelMaxLen),
+								stringvalidator.UTF8LengthAtMost(celFallbackButtonLabelMaxLen),
 							},
 						},
 					},
