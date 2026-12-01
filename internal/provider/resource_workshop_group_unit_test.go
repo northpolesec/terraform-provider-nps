@@ -182,6 +182,17 @@ resource "nps_workshop_group" "exceptions" {
 `, name, description, tags, members)
 }
 
+func checkFakeTags(f *fakeDirectoryClient, groupID string, want ...string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if got := slices.Sorted(slices.Values(f.groups[groupID].GetTags())); !slices.Equal(got, want) {
+			return fmt.Errorf("Workshop group tags = %v, want %v", got, want)
+		}
+		return nil
+	}
+}
+
 func checkFakeMembers(f *fakeDirectoryClient, want ...string) resource.TestCheckFunc {
 	return func(*terraform.State) error {
 		if got := f.memberNames(); !slices.Equal(got, want) {
@@ -226,6 +237,31 @@ func TestGroupResourceConverges(t *testing.T) {
 					resource.TestCheckResourceAttr(addr, "description", "Renamed"),
 					resource.TestCheckResourceAttr(addr, "tags.#", "2"),
 					checkFakeMembers(fake, "bob", "carol"),
+				),
+			},
+			{
+				// An empty set removes every member and stays empty, not null.
+				Config: testGroupConfig("exceptions-renamed", "Renamed", `["dev", "prod"]`, `[]`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(addr, "members.#", "0"),
+					checkFakeMembers(fake),
+				),
+			},
+			{
+				// With tags and members omitted (null), a tag and a member
+				// added outside Terraform survive the apply.
+				PreConfig: func() {
+					fake.mu.Lock()
+					defer fake.mu.Unlock()
+					g := fake.groups["group-1"]
+					g.SetTags(append(g.GetTags(), "ops"))
+					fake.members["group-1"][fake.users["alice"]] = true
+				},
+				Config: testGroupConfig("exceptions-renamed", "Renamed", `null`, `null`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(addr, "members"),
+					checkFakeTags(fake, "group-1", "dev", "ops", "prod"),
+					checkFakeMembers(fake, "alice"),
 				),
 			},
 			{

@@ -30,8 +30,9 @@ var _ resource.Resource = &GroupResource{}
 var _ resource.ResourceWithImportState = &GroupResource{}
 var _ resource.ResourceWithIdentity = &GroupResource{}
 
-// Workshop stores every username in lowercase and its filter "=" is
-// case-sensitive, so a mixed-case member would never resolve.
+// Workshop stores every username in lowercase. Read returns the stored name
+// and resolveMembers matches it exactly, so a mixed-case member would fail the
+// lookup or show a diff on every plan.
 var noUppercase = regexp.MustCompile(`^[^\p{Lu}]*$`)
 
 func NewGroupResource() resource.Resource {
