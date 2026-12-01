@@ -126,9 +126,20 @@ var (
 // NETWORK_FLOW_DEFAULT_ACTION_DENY. Both spellings are accepted.
 const networkFlowDefaultActionPrefix = "NETWORK_FLOW_DEFAULT_ACTION_"
 
-// celFallbackButtonLabelMaxLen mirrors the max_len the API enforces on
-// SyncSettings.CELFallbackRule.event_detail_button_label.
-const celFallbackButtonLabelMaxLen = 48
+// eventDetailButtonLabelMaxLen mirrors the max_len the API enforces on every
+// event_detail_button_label (Rule, PackageRule and SyncSettings.CELFallbackRule).
+// Protovalidate counts characters, not bytes, so the validators use the UTF8
+// variants.
+const eventDetailButtonLabelMaxLen = 48
+
+// eventDetailButtonLabelValidators bounds a label whose refresh maps an empty
+// API value to null. An explicit "" would refresh as null and never converge,
+// so it is rejected: omit the attribute for no label.
+func eventDetailButtonLabelValidators() []validator.String {
+	return []validator.String{
+		stringvalidator.UTF8LengthBetween(1, eventDetailButtonLabelMaxLen),
+	}
+}
 
 func (r *SyncSettingsResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_workshop_sync_settings"
@@ -340,7 +351,7 @@ func (r *SyncSettingsResource) Schema(ctx context.Context, req resource.SchemaRe
 							Validators: []validator.String{
 								// Mirrors the proto's max_len, so an over-long label
 								// fails the plan instead of the apply.
-								stringvalidator.LengthAtMost(celFallbackButtonLabelMaxLen),
+								stringvalidator.UTF8LengthAtMost(eventDetailButtonLabelMaxLen),
 							},
 						},
 					},

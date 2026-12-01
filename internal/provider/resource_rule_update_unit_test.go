@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/list"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -40,6 +43,12 @@ type fakeWorkshopClient struct {
 
 	syncDeleteCalls int // number of DeleteSyncSettings calls
 	syncUpdateCalls int // number of UpdateSyncSettings calls
+
+	rules []*apipb.Rule // returned by ListRules
+}
+
+func (f *fakeWorkshopClient) ListRules(ctx context.Context, in *apipb.ListRulesRequest, _ ...grpc.CallOption) (*apipb.ListRulesResponse, error) {
+	return apipb.ListRulesResponse_builder{Rules: f.rules}.Build(), nil
 }
 
 func (f *fakeWorkshopClient) DeleteSyncSettings(ctx context.Context, in *apipb.DeleteSyncSettingsRequest, _ ...grpc.CallOption) (*apipb.DeleteSyncSettingsResponse, error) {
@@ -223,6 +232,97 @@ func TestBuildCreateRuleRequestSeatbeltPolicy(t *testing.T) {
 	})
 	if got := req.GetRule().GetSeatbeltPolicy(); got != "" {
 		t.Errorf("seatbelt_policy should be unset, got %q", got)
+	}
+}
+
+// TestRuleEventDetailButtonLabel checks the label reaches the upsert request
+// and that both refresh paths (Read and List) return it unchanged, so a set
+// label shows no drift. An empty API value (cleared in the Workshop UI)
+// refreshes as null, so it shows as drift against a configured label.
+func TestRuleEventDetailButtonLabel(t *testing.T) {
+	ctx := context.Background()
+	r := &RuleResource{}
+	var sResp resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sResp)
+	var iResp resource.IdentitySchemaResponse
+	r.IdentitySchema(ctx, resource.IdentitySchemaRequest{}, &iResp)
+
+	plan := RuleResourceModel{
+		Identifier:             types.StringValue("abc"),
+		RuleType:               types.StringValue("BINARY"),
+		Tag:                    types.StringValue("global"),
+		Policy:                 types.StringValue("BLOCKLIST"),
+		BlockReason:            types.StringValue("POLICY"),
+		EventDetailButtonLabel: types.StringValue("Request access"),
+		Id:                     types.StringValue("rule-1"),
+	}
+	if got := buildCreateRuleRequest(plan).GetRule().GetEventDetailButtonLabel(); got != "Request access" {
+		t.Errorf("request event_detail_button_label = %q, want %q", got, "Request access")
+	}
+
+	fakeWithRule := func(apiLabel string) *fakeWorkshopClient {
+		return &fakeWorkshopClient{rules: []*apipb.Rule{apipb.Rule_builder{
+			RuleId:                 "rule-1",
+			Identifier:             "abc",
+			RuleType:               apipb.RuleType_BINARY,
+			Policy:                 apipb.Policy_BLOCKLIST,
+			Tag:                    "global",
+			EventDetailButtonLabel: apiLabel,
+		}.Build()}}
+	}
+
+	readLabel := func(apiLabel string) types.String {
+		r.client = fakeWithRule(apiLabel)
+
+		req := resource.ReadRequest{State: tfsdk.State{Schema: sResp.Schema}}
+		if diags := req.State.Set(ctx, plan); diags.HasError() {
+			t.Fatalf("building state: %v", diags)
+		}
+		resp := &resource.ReadResponse{
+			State:    tfsdk.State{Schema: sResp.Schema},
+			Identity: &tfsdk.ResourceIdentity{Schema: iResp.IdentitySchema},
+		}
+		r.Read(ctx, req, resp)
+		var got RuleResourceModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &got)...)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Read: %v", resp.Diagnostics)
+		}
+		return got.EventDetailButtonLabel
+	}
+
+	listLabel := func(apiLabel string) types.String {
+		r.client = fakeWithRule(apiLabel)
+
+		stream := &list.ListResultsStream{}
+		r.List(ctx, list.ListRequest{
+			IncludeResource:        true,
+			ResourceSchema:         sResp.Schema,
+			ResourceIdentitySchema: iResp.IdentitySchema,
+		}, stream)
+		var models []RuleResourceModel
+		stream.Results(func(res list.ListResult) bool {
+			var m RuleResourceModel
+			res.Diagnostics.Append(res.Resource.Get(ctx, &m)...)
+			if res.Diagnostics.HasError() {
+				t.Fatalf("List: %v", res.Diagnostics)
+			}
+			models = append(models, m)
+			return true
+		})
+		if len(models) != 1 {
+			t.Fatalf("List returned %d results, want 1", len(models))
+		}
+		return models[0].EventDetailButtonLabel
+	}
+
+	for name, refresh := range map[string]func(string) types.String{"Read": readLabel, "List": listLabel} {
+		if got := refresh("Request access"); got != types.StringValue("Request access") {
+			t.Errorf("%s with a set label: got %v, want %q", name, got, "Request access")
+		}
+		if got := refresh(""); !got.IsNull() {
+			t.Errorf("%s with an empty API label: got %v, want null", name, got)
+		}
 	}
 }
 

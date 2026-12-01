@@ -477,37 +477,73 @@ func TestSyncSettingsOnDemandUnspecifiedStateIsNull(t *testing.T) {
 	}
 }
 
-// TestSyncSettingsCelFallbackButtonLabelLength pins the label to the max_len
-// the API enforces, so an over-long value fails the plan rather than the apply.
-func TestSyncSettingsCelFallbackButtonLabelLength(t *testing.T) {
+// TestEventDetailButtonLabelValidation pins every event_detail_button_label to
+// the max_len the API enforces, counted in characters as protovalidate does, so
+// an over-long label fails the plan rather than the apply. The rule labels
+// refresh an empty API value as null, so they also reject an explicit "".
+func TestEventDetailButtonLabelValidation(t *testing.T) {
 	ctx := context.Background()
+
+	resourceAttr := func(r resource.Resource) schema.StringAttribute {
+		var sResp resource.SchemaResponse
+		r.Schema(ctx, resource.SchemaRequest{}, &sResp)
+		a, ok := sResp.Schema.Attributes["event_detail_button_label"].(schema.StringAttribute)
+		if !ok {
+			t.Fatal("event_detail_button_label is not a StringAttribute")
+		}
+		return a
+	}
 	var sResp resource.SchemaResponse
 	(&SyncSettingsResource{}).Schema(ctx, resource.SchemaRequest{}, &sResp)
-
 	block, ok := sResp.Schema.Blocks["cel_fallback_rule"].(schema.ListNestedBlock)
 	if !ok {
 		t.Fatal("cel_fallback_rule is not a ListNestedBlock")
 	}
-	attribute, ok := block.NestedObject.Attributes["event_detail_button_label"].(schema.StringAttribute)
+	syncAttr, ok := block.NestedObject.Attributes["event_detail_button_label"].(schema.StringAttribute)
 	if !ok {
-		t.Fatal("event_detail_button_label is not a StringAttribute")
+		t.Fatal("cel_fallback_rule.event_detail_button_label is not a StringAttribute")
 	}
 
-	validate := func(s string) diag.Diagnostics {
-		var diags diag.Diagnostics
-		for _, v := range attribute.Validators {
-			vResp := &validator.StringResponse{}
-			v.ValidateString(ctx, validator.StringRequest{ConfigValue: types.StringValue(s)}, vResp)
-			diags.Append(vResp.Diagnostics...)
-		}
-		return diags
-	}
+	for _, c := range []struct {
+		name         string
+		attribute    schema.StringAttribute
+		rejectsEmpty bool
+	}{
+		{"nps_workshop_rule", resourceAttr(&RuleResource{}), true},
+		{"nps_package_rule", resourceAttr(&PackageRuleResource{}), true},
+		// The sync settings label is an optional proto field, so "" round-trips.
+		{"nps_workshop_sync_settings.cel_fallback_rule", syncAttr, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			validate := func(s string) diag.Diagnostics {
+				var diags diag.Diagnostics
+				for _, v := range c.attribute.Validators {
+					vResp := &validator.StringResponse{}
+					v.ValidateString(ctx, validator.StringRequest{ConfigValue: types.StringValue(s)}, vResp)
+					diags.Append(vResp.Diagnostics...)
+				}
+				return diags
+			}
 
-	if diags := validate(strings.Repeat("a", celFallbackButtonLabelMaxLen)); diags.HasError() {
-		t.Errorf("a %d-character label should be accepted: %v", celFallbackButtonLabelMaxLen, diags)
-	}
-	if diags := validate(strings.Repeat("a", celFallbackButtonLabelMaxLen+1)); !diags.HasError() {
-		t.Errorf("a %d-character label should be rejected", celFallbackButtonLabelMaxLen+1)
+			for _, tc := range []struct {
+				label string
+				value string
+				ok    bool
+			}{
+				{"48 ASCII characters", strings.Repeat("a", eventDetailButtonLabelMaxLen), true},
+				{"49 ASCII characters", strings.Repeat("a", eventDetailButtonLabelMaxLen+1), false},
+				// 48 two-byte characters are 96 bytes, over a byte-counted limit.
+				{"48 multibyte characters", strings.Repeat("é", eventDetailButtonLabelMaxLen), true},
+				{"49 multibyte characters", strings.Repeat("é", eventDetailButtonLabelMaxLen+1), false},
+			} {
+				if diags := validate(tc.value); diags.HasError() == tc.ok {
+					t.Errorf("%s: accepted = %v, want %v (%v)", tc.label, !diags.HasError(), tc.ok, diags)
+				}
+			}
+			if c.rejectsEmpty && !validate("").HasError() {
+				t.Error("an empty label should be rejected")
+			}
+		})
 	}
 }
 
