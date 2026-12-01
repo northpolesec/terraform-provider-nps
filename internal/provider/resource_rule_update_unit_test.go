@@ -235,10 +235,8 @@ func TestBuildCreateRuleRequestSeatbeltPolicy(t *testing.T) {
 	}
 }
 
-// TestRuleEventDetailButtonLabel checks the label reaches the upsert request
-// and that both refresh paths (Read and List) return it unchanged, so a set
-// label shows no drift. An empty API value (cleared in the Workshop UI)
-// refreshes as null, so it shows as drift against a configured label.
+// TestRuleEventDetailButtonLabel: an empty API value (cleared in the Workshop
+// UI) refreshes as null, so it shows as drift against a configured label.
 func TestRuleEventDetailButtonLabel(t *testing.T) {
 	ctx := context.Background()
 	r := &RuleResource{}

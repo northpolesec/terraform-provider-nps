@@ -478,9 +478,8 @@ func TestSyncSettingsOnDemandUnspecifiedStateIsNull(t *testing.T) {
 }
 
 // TestEventDetailButtonLabelValidation pins every event_detail_button_label to
-// the max_len the API enforces, counted in characters as protovalidate does, so
-// an over-long label fails the plan rather than the apply. The rule labels
-// refresh an empty API value as null, so they also reject an explicit "".
+// the max_len the API enforces, so an over-long label fails the plan rather
+// than the apply.
 func TestEventDetailButtonLabelValidation(t *testing.T) {
 	ctx := context.Background()
 
