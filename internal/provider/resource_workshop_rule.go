@@ -53,17 +53,18 @@ type RuleIdentityModel struct {
 
 // RuleResourceModel describes the resource data model.
 type RuleResourceModel struct {
-	Identifier            types.String                    `tfsdk:"identifier"`
-	RuleType              types.String                    `tfsdk:"rule_type"`
-	Policy                types.String                    `tfsdk:"policy"`
-	BlockReason           types.String                    `tfsdk:"block_reason"`
-	Tag                   types.String                    `tfsdk:"tag"`
-	Comment               types.String                    `tfsdk:"comment"`
-	CustomMsg             types.String                    `tfsdk:"custom_msg"`
-	CustomURL             types.String                    `tfsdk:"custom_url"`
-	CELExpr               types.String                    `tfsdk:"cel_expr"`
-	SeatbeltPolicy        types.String                    `tfsdk:"seatbelt_policy"`
-	AffectedHostThreshold *RuleAffectedHostThresholdModel `tfsdk:"affected_host_threshold"`
+	Identifier             types.String                    `tfsdk:"identifier"`
+	RuleType               types.String                    `tfsdk:"rule_type"`
+	Policy                 types.String                    `tfsdk:"policy"`
+	BlockReason            types.String                    `tfsdk:"block_reason"`
+	Tag                    types.String                    `tfsdk:"tag"`
+	Comment                types.String                    `tfsdk:"comment"`
+	CustomMsg              types.String                    `tfsdk:"custom_msg"`
+	CustomURL              types.String                    `tfsdk:"custom_url"`
+	EventDetailButtonLabel types.String                    `tfsdk:"event_detail_button_label"`
+	CELExpr                types.String                    `tfsdk:"cel_expr"`
+	SeatbeltPolicy         types.String                    `tfsdk:"seatbelt_policy"`
+	AffectedHostThreshold  *RuleAffectedHostThresholdModel `tfsdk:"affected_host_threshold"`
 
 	Id types.String `tfsdk:"id"`
 }
@@ -255,6 +256,12 @@ func (r *RuleResource) Schema(ctx context.Context, req resource.SchemaRequest, r
 				MarkdownDescription: "A custom URL to redirect the user to when this rule causes Santa to block the execution. Setting a custom URL will override the `EventDetailURL` used by the Open button.",
 				Optional:            true,
 			},
+			"event_detail_button_label": schema.StringAttribute{
+				Description:         "A custom label for the Open button in the Santa UI when this rule causes Santa to block the execution. At most 48 characters.",
+				MarkdownDescription: "A custom label for the Open button in the Santa UI when this rule causes Santa to block the execution. At most 48 characters.",
+				Optional:            true,
+				Validators:          eventDetailButtonLabelValidators(),
+			},
 
 			// Computed value, returned from Create. The ID changes on every
 			// upsert (including in-place updates), so it is intentionally left
@@ -443,15 +450,16 @@ func buildCreateRuleRequest(data RuleResourceModel) *apipb.CreateRuleRequest {
 	rulePolicy := apipb.Policy_value[data.Policy.ValueString()]
 
 	ruleBuilder := apipb.Rule_builder{
-		Identifier:     data.Identifier.ValueString(),
-		RuleType:       apipb.RuleType(ruleType),
-		Policy:         apipb.Policy(rulePolicy),
-		Tag:            data.Tag.ValueString(),
-		Comment:        data.Comment.ValueString(),
-		CustomMsg:      data.CustomMsg.ValueString(),
-		CustomUrl:      data.CustomURL.ValueString(),
-		CelExpr:        data.CELExpr.ValueString(),
-		SeatbeltPolicy: data.SeatbeltPolicy.ValueString(),
+		Identifier:             data.Identifier.ValueString(),
+		RuleType:               apipb.RuleType(ruleType),
+		Policy:                 apipb.Policy(rulePolicy),
+		Tag:                    data.Tag.ValueString(),
+		Comment:                data.Comment.ValueString(),
+		CustomMsg:              data.CustomMsg.ValueString(),
+		CustomUrl:              data.CustomURL.ValueString(),
+		EventDetailButtonLabel: data.EventDetailButtonLabel.ValueString(),
+		CelExpr:                data.CELExpr.ValueString(),
+		SeatbeltPolicy:         data.SeatbeltPolicy.ValueString(),
 	}
 	if br := data.BlockReason.ValueString(); br != "" {
 		ruleBuilder.BlockReason = apipb.Rule_BlockReason(apipb.Rule_BlockReason_value[utils.NormalizeEnum(br, blockReasonPrefix)])
@@ -526,6 +534,7 @@ func (r *RuleResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 	if rule.GetCustomUrl() != "" {
 		data.CustomURL = types.StringValue(rule.GetCustomUrl())
 	}
+	data.EventDetailButtonLabel = emptyStringToNull(rule.GetEventDetailButtonLabel())
 	if rule.GetCelExpr() != "" {
 		data.CELExpr = types.StringValue(rule.GetCelExpr())
 	}
@@ -672,6 +681,7 @@ func (r *RuleResource) List(ctx context.Context, req list.ListRequest, stream *l
 				if rule.GetCustomUrl() != "" {
 					model.CustomURL = types.StringValue(rule.GetCustomUrl())
 				}
+				model.EventDetailButtonLabel = emptyStringToNull(rule.GetEventDetailButtonLabel())
 				if rule.GetCelExpr() != "" {
 					model.CELExpr = types.StringValue(rule.GetCelExpr())
 				}

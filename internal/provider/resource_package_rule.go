@@ -220,9 +220,10 @@ func (r *PackageRuleResource) Schema(ctx context.Context, req resource.SchemaReq
 				Optional:            true,
 			},
 			"event_detail_button_label": schema.StringAttribute{
-				Description:         "A custom label for the Open button in the Santa UI.",
-				MarkdownDescription: "A custom label for the Open button in the Santa UI.",
+				Description:         "A custom label for the Open button in the Santa UI. At most 48 characters.",
+				MarkdownDescription: "A custom label for the Open button in the Santa UI. At most 48 characters.",
 				Optional:            true,
+				Validators:          eventDetailButtonLabelValidators(),
 			},
 
 			// Computed value, returned from Create. The ID changes on every

@@ -29,12 +29,15 @@ resource "nps_workshop_rule" "say" {
 }
 
 # A global blocklist rule that will only be added if it would affect fewer than
-# 50 hosts in the previous 30 days.
+# 50 hosts in the previous 30 days. The Open button in the block dialog sends the
+# user to an internal help page.
 resource "nps_workshop_rule" "yes" {
-  identifier = "platform:com.apple.yes"
-  rule_type  = "SIGNINGID"
-  policy     = "BLOCKLIST"
-  tag        = "global"
+  identifier                = "platform:com.apple.yes"
+  rule_type                 = "SIGNINGID"
+  policy                    = "BLOCKLIST"
+  tag                       = "global"
+  custom_url                = "https://help.example.com/blocked/yes"
+  event_detail_button_label = "Request access"
 
   affected_host_threshold {
     days       = 30
@@ -61,6 +64,7 @@ resource "nps_workshop_rule" "yes" {
 - `comment` (String) A comment to add to this rule. Will be displayed in the Workshop UI.
 - `custom_msg` (String) A custom message to display to the user when this rule causes Santa to block the execution.
 - `custom_url` (String) A custom URL to redirect the user to when this rule causes Santa to block the execution. Setting a custom URL will override the `EventDetailURL` used by the Open button.
+- `event_detail_button_label` (String) A custom label for the Open button in the Santa UI when this rule causes Santa to block the execution. At most 48 characters.
 - `seatbelt_policy` (String) The seatbelt policy to apply when running the targeted process under `santactl sandbox`. Required when the policy is set to `SEATBELT`, or when the policy is `CEL` and the CEL expression can return `SEATBELT`.
 
 ### Read-Only
