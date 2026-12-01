@@ -168,6 +168,7 @@ func (p *NPSProvider) Resources(ctx context.Context) []func() resource.Resource 
 		NewDirectorySettingsResource,
 		NewExportConfigSettingsResource,
 		NewFileAccessRuleResource,
+		NewGroupResource,
 		NewMCPServerSettingsResource,
 		NewMPASettingsResource,
 		NewNetworkFlowRuleResource,
