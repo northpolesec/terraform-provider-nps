@@ -112,7 +112,7 @@ resource "nps_workshop_package_rule" "engineering_cel" {
 - `cel_expr` (String) A CEL expression to attach to the rules created from this package rule. Required when the policy is `CEL`, and rejected otherwise.
 - `custom_msg` (String) A custom message to display to the user when a rule created from this package rule causes Santa to block the execution.
 - `custom_url` (String) A custom URL to redirect the user to when a rule created from this package rule causes Santa to block the execution. Setting a custom URL will override the `EventDetailURL` used by the Open button.
-- `event_detail_button_label` (String) A custom label for the Open button in the Santa UI.
+- `event_detail_button_label` (String) A custom label for the Open button in the Santa UI. At most 48 characters.
 - `max_date` (String) Optional: Only include versions released before this date. Format: RFC3339 (e.g., `2024-12-31T23:59:59Z`).
 - `min_date` (String) Optional: Only include versions released after this date. Format: RFC3339 (e.g., `2024-01-01T00:00:00Z`).
 - `version_cel` (String) Optional: CEL expression selecting which package versions this rule covers. It is evaluated during materialization and ANDed with `min_date`, `max_date`, and `version_regexp`. Variables: `version`, `released_at`, `target`, `latest_released_at`, `version_rank`, and `version_count`. Must return a boolean. This selects versions; `cel_expr` is the execution-time policy attached to the rules that are created.
