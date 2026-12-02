@@ -309,6 +309,56 @@ func (k namedKind) resolve(ctx context.Context, name string) (namedTarget, error
 	return namedTarget{}, fmt.Errorf("%w: no directory user has %s %q", errNotFound, k.noun, name)
 }
 
+// resolveAll resolves names in order. With skipMissing, it drops names that
+// no directory user has instead of failing.
+func (k namedKind) resolveAll(ctx context.Context, names []string, skipMissing bool) ([]namedTarget, error) {
+	var out []namedTarget
+	for _, name := range names {
+		t, err := k.resolve(ctx, name)
+		if skipMissing && errors.Is(err, errNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+// namedDiff holds the targets of one kind that gain or lose the tag.
+type namedDiff struct {
+	kind        namedKind
+	add, remove []namedTarget
+}
+
+// namedDiffs diffs the department and cost center names from state to plan.
+// It resolves every planned target before any write, so a missing one fails
+// the whole apply. Removed targets that are already gone are skipped.
+func (r *TagResource) namedDiffs(ctx context.Context, plan, state TagResourceModel, diags *diag.Diagnostics) []namedDiff {
+	var diffs []namedDiff
+	for _, k := range r.namedKinds() {
+		planNames := setStrings(ctx, *k.attr(&plan), diags)
+		stateNames := setStrings(ctx, *k.attr(&state), diags)
+		if diags.HasError() {
+			return nil
+		}
+		add, err := k.resolveAll(ctx, planNames, false)
+		if err != nil {
+			diags.AddError("Client Error", fmt.Sprintf("Failed to resolve %s: %v", k.noun, err))
+			return nil
+		}
+		removed := slices.DeleteFunc(stateNames, func(n string) bool { return slices.Contains(planNames, n) })
+		remove, err := k.resolveAll(ctx, removed, true)
+		if err != nil {
+			diags.AddError("Client Error", fmt.Sprintf("Failed to resolve %s: %v", k.noun, err))
+			return nil
+		}
+		diffs = append(diffs, namedDiff{kind: k, add: add, remove: remove})
+	}
+	return diffs
+}
+
 func (k namedKind) setTag(ctx context.Context, t namedTarget, tag string, present bool) error {
 	newTags, changed := withTag(t.tags, tag, present)
 	if !changed {
@@ -374,24 +424,9 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 		}
 		resolved = append(resolved, resolvedGroupRef{ref, g})
 	}
-	type resolvedNamed struct {
-		kind   namedKind
-		target namedTarget
-	}
-	var named []resolvedNamed
-	for _, k := range r.namedKinds() {
-		names := setStrings(ctx, *k.attr(&data), &resp.Diagnostics)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		for _, name := range names {
-			t, err := k.resolve(ctx, name)
-			if err != nil {
-				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve %s %q: %v", k.noun, name, err))
-				return
-			}
-			named = append(named, resolvedNamed{k, t})
-		}
+	namedDiffs := r.namedDiffs(ctx, data, TagResourceModel{}, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
 	tag := data.Name.ValueString()
@@ -414,11 +449,13 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 		}
 		assigned = append(assigned, rr)
 	}
-	for _, n := range named {
-		if err := n.kind.setTag(ctx, n.target, tag, true); err != nil {
-			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to %s %q: %v", n.kind.noun, n.target.name, err))
-			r.rollbackCreate(ctx, tag, assigned)
-			return
+	for _, d := range namedDiffs {
+		for _, t := range d.add {
+			if err := d.kind.setTag(ctx, t, tag, true); err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to %s %q: %v", d.kind.noun, t.name, err))
+				r.rollbackCreate(ctx, tag, assigned)
+				return
+			}
 		}
 	}
 
@@ -505,18 +542,15 @@ func (r *TagResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 	}
 
 	for _, k := range r.namedKinds() {
+		targets, err := k.resolveAll(ctx, setStrings(ctx, *k.attr(&data), &resp.Diagnostics), true)
+		if err != nil {
+			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve %s: %v", k.noun, err))
+			return
+		}
 		var kept []string
-		for _, name := range setStrings(ctx, *k.attr(&data), &resp.Diagnostics) {
-			t, err := k.resolve(ctx, name)
-			if errors.Is(err, errNotFound) {
-				continue
-			}
-			if err != nil {
-				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve %s %q: %v", k.noun, name, err))
-				return
-			}
+		for _, t := range targets {
 			if slices.Contains(t.tags, tag) {
-				kept = append(kept, name)
+				kept = append(kept, t.name)
 			}
 		}
 		*k.attr(&data) = stringSetOrNull(ctx, kept, &resp.Diagnostics)
@@ -619,44 +653,9 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 		return
 	}
 
-	// A department's or cost center's name is its identity, so they diff by
-	// name. Resolve the planned ones before any write so a missing target
-	// fails the whole update. Skip targets that are in state but gone.
-	type namedDiff struct {
-		kind        namedKind
-		add, remove []namedTarget
-	}
-	var namedDiffs []namedDiff
-	for _, k := range r.namedKinds() {
-		planNames := setStrings(ctx, *k.attr(&plan), &resp.Diagnostics)
-		stateNames := setStrings(ctx, *k.attr(&state), &resp.Diagnostics)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		d := namedDiff{kind: k}
-		for _, name := range planNames {
-			t, err := k.resolve(ctx, name)
-			if err != nil {
-				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve %s %q: %v", k.noun, name, err))
-				return
-			}
-			d.add = append(d.add, t)
-		}
-		for _, name := range stateNames {
-			if slices.Contains(planNames, name) {
-				continue
-			}
-			t, err := k.resolve(ctx, name)
-			if errors.Is(err, errNotFound) {
-				continue
-			}
-			if err != nil {
-				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve %s %q: %v", k.noun, name, err))
-				return
-			}
-			d.remove = append(d.remove, t)
-		}
-		namedDiffs = append(namedDiffs, d)
+	namedDiffs := r.namedDiffs(ctx, plan, state, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
 	tag := plan.Name.ValueString()

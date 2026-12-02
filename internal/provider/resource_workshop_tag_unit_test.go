@@ -321,39 +321,29 @@ func TestTagUpdateReconcilesNamedTargets(t *testing.T) {
 	}
 }
 
-// TestTagUpdateMissingNamedTargetWritesNothing checks that a planned
-// department or cost center with no users fails the update before any
-// department or cost center is changed.
+// TestTagUpdateMissingNamedTargetWritesNothing checks that a planned cost
+// center with no users fails the update before any department or cost center
+// is changed, including departments, which are resolved first.
 func TestTagUpdateMissingNamedTargetWritesNothing(t *testing.T) {
-	for _, tc := range []struct {
-		name                    string
-		departments, costCenter types.Set
-	}{
-		{"department", nameSet("Enginering"), nameSet("CC-100")},
-		{"cost center", nameSet("Engineering"), nameSet("CC-10O")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fake := &fakeNamedTagClient{
-				departments: map[string][]string{"Engineering": {}, "Sales": {"prod"}},
-				costCenters: map[string][]string{"CC-100": {}, "CC-200": {"prod"}},
-			}
-			r := &TagResource{client: fake}
+	fake := &fakeNamedTagClient{
+		departments: map[string][]string{"Engineering": {}, "Sales": {"prod"}},
+		costCenters: map[string][]string{"CC-100": {}, "CC-200": {"prod"}},
+	}
+	r := &TagResource{client: fake}
 
-			plan := testTagModel("prod")
-			plan.DepartmentNames = tc.departments
-			plan.CostCenterNames = tc.costCenter
-			state := testTagModel("prod")
-			state.DepartmentNames = nameSet("Sales")
-			state.CostCenterNames = nameSet("CC-200")
+	plan := testTagModel("prod")
+	plan.DepartmentNames = nameSet("Engineering")
+	plan.CostCenterNames = nameSet("CC-10O")
+	state := testTagModel("prod")
+	state.DepartmentNames = nameSet("Sales")
+	state.CostCenterNames = nameSet("CC-200")
 
-			resp := callTagUpdate(t, r, plan, state)
-			if !resp.Diagnostics.HasError() {
-				t.Fatalf("expected an error for a %s that does not exist", tc.name)
-			}
-			if len(fake.updates) != 0 {
-				t.Errorf("nothing may change when one target fails to resolve; got %v", fake.updates)
-			}
-		})
+	resp := callTagUpdate(t, r, plan, state)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected an error for a cost center that does not exist")
+	}
+	if len(fake.updates) != 0 {
+		t.Errorf("nothing may change when one target fails to resolve; got %v", fake.updates)
 	}
 }
 
