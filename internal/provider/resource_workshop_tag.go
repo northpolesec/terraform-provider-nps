@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/list"
@@ -30,6 +31,16 @@ var _ list.ListResource = &TagResource{}
 var _ list.ListResourceWithConfigure = &TagResource{}
 
 var errNotFound = errors.New("not found")
+
+// tagWriteMu serializes every read-modify-write of a group, department or
+// cost center tag list in this provider process. Workshop only replaces a
+// whole tag list, so two tag resources that share a target and apply in
+// parallel would otherwise each write back the list they read and drop the
+// other's tag.
+// ponytail: one lock for all targets, so tag writes run one at a time, and it
+// does not cover other Terraform runs or the Workshop UI. Upgrade to per-target
+// locks if applies get slow, or to add/remove tag RPCs in Workshop.
+var tagWriteMu sync.Mutex
 
 func NewTagResource() resource.Resource {
 	return &TagResource{}
@@ -73,13 +84,6 @@ func listGroupsPage(ret *apipb.ListGroupsResponse) ([]*apipb.Group, bool) {
 func listTagsPage(ret *apipb.ListTagsResponse) ([]*apipb.TagStats, bool) {
 	tags := ret.GetTags()
 	return tags, pageHasMore(len(tags), ret.GetMore())
-}
-
-// resolvedGroupRef pairs a user-supplied group reference with the resolved
-// group object.
-type resolvedGroupRef struct {
-	ref groupRef
-	g   *apipb.Group
 }
 
 func (r *TagResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -326,15 +330,15 @@ func (k namedKind) resolveAll(ctx context.Context, names []string, skipMissing b
 	return out, nil
 }
 
-// namedDiff holds the targets of one kind that gain or lose the tag.
+// namedDiff holds the names of one kind that gain or lose the tag.
 type namedDiff struct {
 	kind        namedKind
-	add, remove []namedTarget
+	add, remove []string
 }
 
 // namedDiffs diffs the department and cost center names from state to plan.
 // It resolves every planned target before any write, so a missing one fails
-// the whole apply. Removed targets that are already gone are skipped.
+// the whole apply.
 func (r *TagResource) namedDiffs(ctx context.Context, plan, state TagResourceModel, diags *diag.Diagnostics) []namedDiff {
 	var diffs []namedDiff
 	for _, k := range r.namedKinds() {
@@ -343,23 +347,28 @@ func (r *TagResource) namedDiffs(ctx context.Context, plan, state TagResourceMod
 		if diags.HasError() {
 			return nil
 		}
-		add, err := k.resolveAll(ctx, planNames, false)
-		if err != nil {
+		if _, err := k.resolveAll(ctx, planNames, false); err != nil {
 			diags.AddError("Client Error", fmt.Sprintf("Failed to resolve %s: %v", k.noun, err))
 			return nil
 		}
 		removed := slices.DeleteFunc(stateNames, func(n string) bool { return slices.Contains(planNames, n) })
-		remove, err := k.resolveAll(ctx, removed, true)
-		if err != nil {
-			diags.AddError("Client Error", fmt.Sprintf("Failed to resolve %s: %v", k.noun, err))
-			return nil
-		}
-		diffs = append(diffs, namedDiff{kind: k, add: add, remove: remove})
+		diffs = append(diffs, namedDiff{kind: k, add: planNames, remove: removed})
 	}
 	return diffs
 }
 
-func (k namedKind) setTag(ctx context.Context, t namedTarget, tag string, present bool) error {
+// setTag adds (present) or removes (!present) tag on the named target, from
+// its current tags. Removing from a target that is gone is a no-op.
+func (k namedKind) setTag(ctx context.Context, name, tag string, present bool) error {
+	tagWriteMu.Lock()
+	defer tagWriteMu.Unlock()
+	t, err := k.resolve(ctx, name)
+	if !present && errors.Is(err, errNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	newTags, changed := withTag(t.tags, tag, present)
 	if !changed {
 		return nil
@@ -379,10 +388,19 @@ func withTag(tags []string, tag string, present bool) ([]string, bool) {
 	return slices.DeleteFunc(slices.Clone(tags), func(t string) bool { return t == tag }), true
 }
 
-// setGroupTag adds (present) or removes (!present) tag from the group,
-// preserving the group's other attributes. It is a no-op if the group is
-// already in the desired state.
-func (r *TagResource) setGroupTag(ctx context.Context, g *apipb.Group, tag string, present bool) error {
+// setGroupTag adds (present) or removes (!present) tag from the group, from
+// its current tags, preserving the group's other attributes. It is a no-op if
+// the group is already in the desired state, or is gone and !present.
+func (r *TagResource) setGroupTag(ctx context.Context, ref groupRef, tag string, present bool) error {
+	tagWriteMu.Lock()
+	defer tagWriteMu.Unlock()
+	g, err := r.resolveGroup(ctx, ref)
+	if !present && errors.Is(err, errNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	newTags, changed := withTag(g.GetTags(), tag, present)
 	if !changed {
 		return nil
@@ -390,7 +408,7 @@ func (r *TagResource) setGroupTag(ctx context.Context, g *apipb.Group, tag strin
 
 	// Echo the existing name and description back so UpdateGroup only mutates
 	// the tag list.
-	_, err := r.client.UpdateGroup(ctx, apipb.UpdateGroupRequest_builder{
+	_, err = r.client.UpdateGroup(ctx, apipb.UpdateGroupRequest_builder{
 		Id:          proto.String(g.GetId()),
 		Name:        proto.String(g.GetName()),
 		Description: proto.String(g.GetDescription()),
@@ -415,14 +433,11 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 	// Pre-resolve every target before touching the backend so typos, missing
 	// targets, and ambiguous matches surface before we create the tag and
 	// leave orphan state behind.
-	resolved := make([]resolvedGroupRef, 0, len(refs))
 	for _, ref := range refs {
-		g, err := r.resolveGroup(ctx, ref)
-		if err != nil {
+		if _, err := r.resolveGroup(ctx, ref); err != nil {
 			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve group %s %q: %v", ref.field, ref.value, err))
 			return
 		}
-		resolved = append(resolved, resolvedGroupRef{ref, g})
 	}
 	namedDiffs := r.namedDiffs(ctx, data, TagResourceModel{}, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
@@ -440,19 +455,19 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 
 	// Track successful assignments so we can best-effort revert them if a
 	// later assignment fails.
-	var assigned []resolvedGroupRef
-	for _, rr := range resolved {
-		if err := r.setGroupTag(ctx, rr.g, tag, true); err != nil {
-			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to group %s %q: %v", rr.ref.field, rr.ref.value, err))
+	var assigned []groupRef
+	for _, ref := range refs {
+		if err := r.setGroupTag(ctx, ref, tag, true); err != nil {
+			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to group %s %q: %v", ref.field, ref.value, err))
 			r.rollbackCreate(ctx, tag, assigned)
 			return
 		}
-		assigned = append(assigned, rr)
+		assigned = append(assigned, ref)
 	}
 	for _, d := range namedDiffs {
-		for _, t := range d.add {
-			if err := d.kind.setTag(ctx, t, tag, true); err != nil {
-				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to %s %q: %v", d.kind.noun, t.name, err))
+		for _, name := range d.add {
+			if err := d.kind.setTag(ctx, name, tag, true); err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to %s %q: %v", d.kind.noun, name, err))
 				r.rollbackCreate(ctx, tag, assigned)
 				return
 			}
@@ -469,17 +484,10 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 // department and cost center. Failures are logged but not surfaced, since the
 // original Create error has already been recorded and a follow-up terraform
 // apply will reconcile any residue.
-func (r *TagResource) rollbackCreate(ctx context.Context, tag string, assigned []resolvedGroupRef) {
-	for _, done := range assigned {
-		// Re-resolve so the group's current tag list is fresh; using the
-		// stale snapshot would no-op since it doesn't yet include the tag.
-		fresh, err := r.resolveGroup(ctx, done.ref)
-		if err != nil {
-			tflog.Warn(ctx, fmt.Sprintf("rollback: failed to re-resolve group %s %q: %v", done.ref.field, done.ref.value, err))
-			continue
-		}
-		if err := r.setGroupTag(ctx, fresh, tag, false); err != nil {
-			tflog.Warn(ctx, fmt.Sprintf("rollback: failed to unassign tag from group %s %q: %v", done.ref.field, done.ref.value, err))
+func (r *TagResource) rollbackCreate(ctx context.Context, tag string, assigned []groupRef) {
+	for _, ref := range assigned {
+		if err := r.setGroupTag(ctx, ref, tag, false); err != nil {
+			tflog.Warn(ctx, fmt.Sprintf("rollback: failed to unassign tag from group %s %q: %v", ref.field, ref.value, err))
 		}
 	}
 	if _, err := r.client.DeleteTag(ctx, apipb.DeleteTagRequest_builder{
@@ -598,41 +606,13 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 		return
 	}
 
-	// Rename first, so the group reconciliation below operates on the new name.
-	// RenameTag preserves every assignment, rule and setting attached to the
-	// tag; replacing the resource instead would discard all of them.
-	if !plan.Name.Equal(state.Name) {
-		if _, err := r.client.RenameTag(ctx, apipb.RenameTagRequest_builder{
-			Tag:    proto.String(state.Name.ValueString()),
-			NewTag: proto.String(plan.Name.ValueString()),
-		}.Build()); err != nil {
-			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to rename tag %q to %q: %v", state.Name.ValueString(), plan.Name.ValueString(), err))
-			return
-		}
-		tflog.Info(ctx, fmt.Sprintf("Renamed tag %q to %q", state.Name.ValueString(), plan.Name.ValueString()))
-
-		// Commit the new name straight away, keeping the group assignments from
-		// prior state. The rename has already happened and there is no undo, so
-		// if the group reconciliation below fails we must still leave state
-		// pointing at the name the tag now has: otherwise the next refresh looks
-		// up the old name, finds nothing, drops the resource from state, and
-		// leaves the renamed tag orphaned. Read reconciles the group lists
-		// against the server, so a stale list here is recovered on the next plan.
-		state.Name = plan.Name
-		resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: plan.Name})...)
-		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-	}
-
 	// Key the diff by the resolved group ID so two refs that alias the same
 	// group (e.g. one by name, one by idp_id) collapse to a single target and
 	// don't produce spurious remove-then-add operations or, worse, strip the
 	// tag when only the alias form changed. Skip groups that no longer exist
 	// in state: they can't be unassigned anyway and TF will reconcile next run.
-	resolveSet := func(refs []groupRef, skipMissing bool) (map[string]resolvedGroupRef, bool) {
-		out := make(map[string]resolvedGroupRef, len(refs))
+	resolveSet := func(refs []groupRef, skipMissing bool) (map[string]groupRef, bool) {
+		out := make(map[string]groupRef, len(refs))
 		for _, ref := range refs {
 			g, err := r.resolveGroup(ctx, ref)
 			if err != nil {
@@ -644,7 +624,7 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 			}
 			// First ref wins; arbitrary but stable per Update call.
 			if _, ok := out[g.GetId()]; !ok {
-				out[g.GetId()] = resolvedGroupRef{ref, g}
+				out[g.GetId()] = ref
 			}
 		}
 		return out, true
@@ -664,34 +644,62 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 		return
 	}
 
+	// Rename only after every planned target resolves, since a rename has no
+	// undo. RenameTag preserves every assignment, rule and setting attached to
+	// the tag; replacing the resource instead would discard all of them.
+	if !plan.Name.Equal(state.Name) {
+		if _, err := r.client.RenameTag(ctx, apipb.RenameTagRequest_builder{
+			Tag:    proto.String(state.Name.ValueString()),
+			NewTag: proto.String(plan.Name.ValueString()),
+		}.Build()); err != nil {
+			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to rename tag %q to %q: %v", state.Name.ValueString(), plan.Name.ValueString(), err))
+			return
+		}
+		tflog.Info(ctx, fmt.Sprintf("Renamed tag %q to %q", state.Name.ValueString(), plan.Name.ValueString()))
+
+		// Commit the new name straight away, keeping the group assignments from
+		// prior state. The rename has already happened and there is no undo, so
+		// if a write below fails we must still leave state
+		// pointing at the name the tag now has: otherwise the next refresh looks
+		// up the old name, finds nothing, drops the resource from state, and
+		// leaves the renamed tag orphaned. Read reconciles the group lists
+		// against the server, so a stale list here is recovered on the next plan.
+		state.Name = plan.Name
+		resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: plan.Name})...)
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+	}
+
 	tag := plan.Name.ValueString()
 
 	// Remove the tag from groups no longer in the plan.
-	for id, rr := range stateSet {
+	for id, ref := range stateSet {
 		if _, ok := planSet[id]; !ok {
-			if err := r.setGroupTag(ctx, rr.g, tag, false); err != nil {
-				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to remove tag from group %s %q: %v", rr.ref.field, rr.ref.value, err))
+			if err := r.setGroupTag(ctx, ref, tag, false); err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to remove tag from group %s %q: %v", ref.field, ref.value, err))
 			}
 		}
 	}
 	// Add the tag to groups newly in the plan.
-	for id, rr := range planSet {
+	for id, ref := range planSet {
 		if _, ok := stateSet[id]; !ok {
-			if err := r.setGroupTag(ctx, rr.g, tag, true); err != nil {
-				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to group %s %q: %v", rr.ref.field, rr.ref.value, err))
+			if err := r.setGroupTag(ctx, ref, tag, true); err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to group %s %q: %v", ref.field, ref.value, err))
 			}
 		}
 	}
 	for _, d := range namedDiffs {
-		for _, t := range d.remove {
-			if err := d.kind.setTag(ctx, t, tag, false); err != nil {
-				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to remove tag from %s %q: %v", d.kind.noun, t.name, err))
+		for _, name := range d.remove {
+			if err := d.kind.setTag(ctx, name, tag, false); err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to remove tag from %s %q: %v", d.kind.noun, name, err))
 			}
 		}
 		// setTag is a no-op for a target that already has the tag.
-		for _, t := range d.add {
-			if err := d.kind.setTag(ctx, t, tag, true); err != nil {
-				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to %s %q: %v", d.kind.noun, t.name, err))
+		for _, name := range d.add {
+			if err := d.kind.setTag(ctx, name, tag, true); err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to %s %q: %v", d.kind.noun, name, err))
 			}
 		}
 	}
@@ -732,16 +740,7 @@ func (r *TagResource) Delete(ctx context.Context, req resource.DeleteRequest, re
 
 	tag := data.Name.ValueString()
 	for _, ref := range refs {
-		g, err := r.resolveGroup(ctx, ref)
-		if errors.Is(err, errNotFound) {
-			// Group is already gone; nothing to unassign.
-			continue
-		}
-		if err != nil {
-			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve group %s %q: %v", ref.field, ref.value, err))
-			return
-		}
-		if err := r.setGroupTag(ctx, g, tag, false); err != nil {
+		if err := r.setGroupTag(ctx, ref, tag, false); err != nil {
 			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to remove tag from group %s %q: %v", ref.field, ref.value, err))
 			return
 		}

@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -54,6 +57,13 @@ func (f *fakeTagClient) CreateTag(ctx context.Context, in *apipb.CreateTagReques
 // framework would normally pre-populate.
 func callTagUpdate(t *testing.T, r *TagResource, plan, state TagResourceModel) *resource.UpdateResponse {
 	t.Helper()
+	req, resp := newTagUpdate(t, r, plan, state)
+	r.Update(context.Background(), req, resp)
+	return resp
+}
+
+func newTagUpdate(t *testing.T, r *TagResource, plan, state TagResourceModel) (resource.UpdateRequest, *resource.UpdateResponse) {
+	t.Helper()
 	ctx := context.Background()
 
 	var sResp resource.SchemaResponse
@@ -75,8 +85,7 @@ func callTagUpdate(t *testing.T, r *TagResource, plan, state TagResourceModel) *
 		State:    tfsdk.State{Schema: sResp.Schema},
 		Identity: &tfsdk.ResourceIdentity{Schema: iResp.IdentitySchema},
 	}
-	r.Update(ctx, req, resp)
-	return resp
+	return req, resp
 }
 
 func testTagModel(name string) TagResourceModel {
@@ -156,30 +165,25 @@ func TestTagUpdateRenameErrorSurfacesDiagnostic(t *testing.T) {
 	}
 }
 
-type failingGroupTagClient struct {
-	fakeTagClient
-}
-
-func (f *failingGroupTagClient) ListGroups(ctx context.Context, in *apipb.ListGroupsRequest, _ ...grpc.CallOption) (*apipb.ListGroupsResponse, error) {
-	return nil, errors.New("list groups is down")
-}
-
-// TestTagUpdateCommitsRenameBeforeGroupWork is the regression test for a
-// rename that succeeded and was then thrown away. RenameTag has no undo, so a
-// later group-reconciliation failure must not leave state pointing at the old
-// name: the next refresh would look that name up, find nothing, drop the
-// resource from state, and leave the renamed tag orphaned.
-func TestTagUpdateCommitsRenameBeforeGroupWork(t *testing.T) {
+// TestTagUpdateCommitsRenameBeforeWrites is the regression test for a rename
+// that succeeded and was then thrown away. RenameTag has no undo, so a later
+// write failure must not leave state pointing at the old name: the next
+// refresh would look that name up, find nothing, drop the resource from
+// state, and leave the renamed tag orphaned.
+func TestTagUpdateCommitsRenameBeforeWrites(t *testing.T) {
 	ctx := context.Background()
-	fake := &failingGroupTagClient{}
+	fake := &fakeNamedTagClient{
+		costCenters:           map[string][]string{"CC-100": {}},
+		failCostCenterUpdates: true,
+	}
 	r := &TagResource{client: fake}
 
 	plan := testTagModel("prod")
-	plan.GroupNames = types.SetValueMust(types.StringType, []attr.Value{types.StringValue("Engineering")})
+	plan.CostCenterNames = nameSet("CC-100")
 
 	resp := callTagUpdate(t, r, plan, testTagModel("production"))
 	if !resp.Diagnostics.HasError() {
-		t.Fatal("expected the group failure to surface as an error")
+		t.Fatal("expected the cost center failure to surface as an error")
 	}
 	if fake.renameCalls != 1 {
 		t.Fatalf("RenameTag calls = %d, want 1", fake.renameCalls)
@@ -202,15 +206,32 @@ func TestTagUpdateCommitsRenameBeforeGroupWork(t *testing.T) {
 	}
 }
 
-// fakeNamedTagClient records each update under "<kind> <name>".
+// fakeNamedTagClient records each update under "<kind> <name>". With meet
+// set, each ListDepartments call reads, then waits for a second concurrent
+// call, or for meetTimeout, before it returns.
 type fakeNamedTagClient struct {
 	fakeTagClient
 
+	mu          sync.Mutex
 	departments map[string][]string
 	costCenters map[string][]string
 	updates     map[string][]string
+	meet        chan struct{}
 
 	failCostCenterUpdates bool
+}
+
+const meetTimeout = 200 * time.Millisecond
+
+func (f *fakeNamedTagClient) meetOtherRead() {
+	if f.meet == nil {
+		return
+	}
+	select {
+	case f.meet <- struct{}{}:
+	case <-f.meet:
+	case <-time.After(meetTimeout):
+	}
 }
 
 func filterName(filter string) (string, error) {
@@ -234,7 +255,10 @@ func (f *fakeNamedTagClient) ListDepartments(ctx context.Context, in *apipb.List
 	if err != nil {
 		return nil, err
 	}
+	f.mu.Lock()
 	tags, ok := f.departments[name]
+	f.mu.Unlock()
+	f.meetOtherRead()
 	if !ok {
 		return apipb.ListDepartmentsResponse_builder{}.Build(), nil
 	}
@@ -264,6 +288,8 @@ func (f *fakeNamedTagClient) ListTags(ctx context.Context, in *apipb.ListTagsReq
 }
 
 func (f *fakeNamedTagClient) UpdateDepartmentTags(ctx context.Context, in *apipb.UpdateDepartmentTagsRequest, _ ...grpc.CallOption) (*apipb.UpdateDepartmentTagsResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.record("department", f.departments, in.GetName(), in.GetTags())
 	return apipb.UpdateDepartmentTagsResponse_builder{}.Build(), nil
 }
@@ -327,19 +353,19 @@ func TestTagUpdateReconcilesNamedTargets(t *testing.T) {
 }
 
 // TestTagUpdateMissingNamedTargetWritesNothing checks that a planned cost
-// center with no users fails the update before any department or cost center
-// is changed, including departments, which are resolved first.
+// center with no users fails the update before the rename or any department
+// or cost center change, including departments, which are resolved first.
 func TestTagUpdateMissingNamedTargetWritesNothing(t *testing.T) {
 	fake := &fakeNamedTagClient{
-		departments: map[string][]string{"Engineering": {}, "Sales": {"prod"}},
-		costCenters: map[string][]string{"CC-100": {}, "CC-200": {"prod"}},
+		departments: map[string][]string{"Engineering": {}, "Sales": {"production"}},
+		costCenters: map[string][]string{"CC-100": {}, "CC-200": {"production"}},
 	}
 	r := &TagResource{client: fake}
 
 	plan := testTagModel("prod")
 	plan.DepartmentNames = nameSet("Engineering")
 	plan.CostCenterNames = nameSet("CC-10O")
-	state := testTagModel("prod")
+	state := testTagModel("production")
 	state.DepartmentNames = nameSet("Sales")
 	state.CostCenterNames = nameSet("CC-200")
 
@@ -347,8 +373,44 @@ func TestTagUpdateMissingNamedTargetWritesNothing(t *testing.T) {
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected an error for a cost center that does not exist")
 	}
+	if fake.renameCalls != 0 {
+		t.Errorf("RenameTag calls = %d, want 0", fake.renameCalls)
+	}
 	if len(fake.updates) != 0 {
 		t.Errorf("nothing may change when one target fails to resolve; got %v", fake.updates)
+	}
+}
+
+// TestTagUpdatesSharingATargetKeepBothTags checks that two tag resources that
+// add their tag to the same department in parallel both keep it. The fake
+// holds each department read until a second one arrives, so without a lock
+// around each read and write, both writes start from the same tags.
+func TestTagUpdatesSharingATargetKeepBothTags(t *testing.T) {
+	fake := &fakeNamedTagClient{
+		departments: map[string][]string{"Engineering": {"laptops"}},
+		meet:        make(chan struct{}),
+	}
+	r := &TagResource{client: fake}
+
+	var wg sync.WaitGroup
+	var resps []*resource.UpdateResponse
+	for _, tag := range []string{"prod", "dev"} {
+		plan := testTagModel(tag)
+		plan.DepartmentNames = nameSet("Engineering")
+		req, resp := newTagUpdate(t, r, plan, testTagModel(tag))
+		resps = append(resps, resp)
+		wg.Go(func() { r.Update(t.Context(), req, resp) })
+	}
+	wg.Wait()
+
+	for _, resp := range resps {
+		if resp.Diagnostics.HasError() {
+			t.Errorf("unexpected error diags: %v", resp.Diagnostics)
+		}
+	}
+	got := slices.Sorted(slices.Values(fake.departments["Engineering"]))
+	if want := []string{"dev", "laptops", "prod"}; !slices.Equal(got, want) {
+		t.Errorf("Engineering tags: got %v, want %v", got, want)
 	}
 }
 
