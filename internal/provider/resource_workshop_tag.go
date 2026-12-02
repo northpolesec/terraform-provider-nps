@@ -460,7 +460,7 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 	for _, ref := range refs {
 		if err := r.setGroupTag(ctx, ref, tag, true); err != nil {
 			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to group %s %q: %v", ref.field, ref.value, err))
-			r.rollbackCreate(ctx, tag, assigned)
+			r.rollbackCreate(ctx, data, assigned, resp)
 			return
 		}
 		assigned = append(assigned, ref)
@@ -469,7 +469,7 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 		for _, name := range d.add {
 			if err := d.kind.setTag(ctx, name, tag, true); err != nil {
 				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to %s %q: %v", d.kind.noun, name, err))
-				r.rollbackCreate(ctx, tag, assigned)
+				r.rollbackCreate(ctx, data, assigned, resp)
 				return
 			}
 		}
@@ -482,10 +482,12 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 // rollbackCreate makes a best-effort attempt to undo a partially-applied
 // Create: it strips the tag from each group that was successfully assigned
 // and then deletes the tag itself, which also removes it from every
-// department and cost center. Failures are logged but not surfaced, since the
-// original Create error has already been recorded and a follow-up terraform
-// apply will reconcile any residue.
-func (r *TagResource) rollbackCreate(ctx context.Context, tag string, assigned []groupRef) {
+// department and cost center. Failures are logged, since the original Create
+// error has already been recorded. If the tag survives, it saves state, so
+// Terraform marks the resource tainted and the next apply deletes and
+// recreates it instead of failing on the existing tag.
+func (r *TagResource) rollbackCreate(ctx context.Context, data TagResourceModel, assigned []groupRef, resp *resource.CreateResponse) {
+	tag := data.Name.ValueString()
 	for _, ref := range assigned {
 		if err := r.setGroupTag(ctx, ref, tag, false); err != nil {
 			tflog.Warn(ctx, fmt.Sprintf("rollback: failed to unassign tag from group %s %q: %v", ref.field, ref.value, err))
@@ -493,6 +495,8 @@ func (r *TagResource) rollbackCreate(ctx context.Context, tag string, assigned [
 	}
 	if err := r.deleteTag(ctx, tag); err != nil {
 		tflog.Warn(ctx, fmt.Sprintf("rollback: failed to delete tag %q: %v", tag, err))
+		resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: data.Name})...)
+		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	}
 }
 

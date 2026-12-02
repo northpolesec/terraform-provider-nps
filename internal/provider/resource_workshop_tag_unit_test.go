@@ -27,6 +27,7 @@ type fakeTagClient struct {
 	svcpb.WorkshopServiceClient
 
 	renameErr error
+	deleteErr error
 
 	renameCalls   int
 	deleteCalls   int
@@ -45,6 +46,9 @@ func (f *fakeTagClient) RenameTag(ctx context.Context, in *apipb.RenameTagReques
 
 func (f *fakeTagClient) DeleteTag(ctx context.Context, in *apipb.DeleteTagRequest, _ ...grpc.CallOption) (*apipb.DeleteTagResponse, error) {
 	f.deleteCalls++
+	if f.deleteErr != nil {
+		return nil, f.deleteErr
+	}
 	return apipb.DeleteTagResponse_builder{}.Build(), nil
 }
 
@@ -473,5 +477,68 @@ func TestTagUpdatePartialFailureKeepsAllNames(t *testing.T) {
 	}
 	if identity.Name.ValueString() != "prod" {
 		t.Errorf("identity name: got %q, want prod", identity.Name.ValueString())
+	}
+}
+
+// TestTagCreateRollbackKeepsStateWhenTagSurvives checks that a failed Create
+// leaves no state when its rollback deletes the tag, and saves state when the
+// delete fails, so the next apply replaces the tag instead of creating it again.
+func TestTagCreateRollbackKeepsStateWhenTagSurvives(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		deleteErr error
+		wantState bool
+	}{
+		{name: "tag deleted", wantState: false},
+		{name: "delete fails", deleteErr: errors.New("unavailable"), wantState: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			fake := &fakeNamedTagClient{
+				fakeTagClient:         fakeTagClient{deleteErr: tc.deleteErr},
+				departments:           map[string][]string{"Engineering": {}},
+				costCenters:           map[string][]string{"CC-100": {}},
+				failCostCenterUpdates: true,
+			}
+			r := &TagResource{client: fake}
+
+			plan := testTagModel("prod")
+			plan.DepartmentNames = nameSet("Engineering")
+			plan.CostCenterNames = nameSet("CC-100")
+
+			var sResp resource.SchemaResponse
+			r.Schema(ctx, resource.SchemaRequest{}, &sResp)
+			var iResp resource.IdentitySchemaResponse
+			r.IdentitySchema(ctx, resource.IdentitySchemaRequest{}, &iResp)
+			req := resource.CreateRequest{Plan: tfsdk.Plan{Schema: sResp.Schema}}
+			if diags := req.Plan.Set(ctx, plan); diags.HasError() {
+				t.Fatalf("failed to build plan: %v", diags)
+			}
+			resp := &resource.CreateResponse{
+				State:    tfsdk.State{Schema: sResp.Schema},
+				Identity: &tfsdk.ResourceIdentity{Schema: iResp.IdentitySchema},
+			}
+			r.Create(ctx, req, resp)
+
+			if !resp.Diagnostics.HasError() {
+				t.Fatal("expected the cost center failure to surface as an error")
+			}
+			if fake.deleteCalls != 1 {
+				t.Fatalf("DeleteTag calls = %d, want 1", fake.deleteCalls)
+			}
+			if got := !resp.State.Raw.IsNull(); got != tc.wantState {
+				t.Fatalf("state saved = %v, want %v", got, tc.wantState)
+			}
+			if !tc.wantState {
+				return
+			}
+			var final TagResourceModel
+			if diags := resp.State.Get(ctx, &final); diags.HasError() {
+				t.Fatalf("reading final state: %v", diags)
+			}
+			if final.Name.ValueString() != "prod" || !final.DepartmentNames.Equal(nameSet("Engineering")) {
+				t.Errorf("state: got name %q departments %v, want prod [Engineering]", final.Name.ValueString(), final.DepartmentNames)
+			}
+		})
 	}
 }
