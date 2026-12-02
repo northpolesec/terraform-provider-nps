@@ -236,7 +236,7 @@ func (f *fakeNamedTagClient) ListDepartments(ctx context.Context, in *apipb.List
 		return nil, err
 	}
 	tags, ok := f.departments[name]
-	if !ok || in.GetPage() > 1 {
+	if !ok {
 		return apipb.ListDepartmentsResponse_builder{}.Build(), nil
 	}
 	return apipb.ListDepartmentsResponse_builder{
@@ -250,7 +250,7 @@ func (f *fakeNamedTagClient) ListCostCenters(ctx context.Context, in *apipb.List
 		return nil, err
 	}
 	tags, ok := f.costCenters[name]
-	if !ok || in.GetPage() > 1 {
+	if !ok {
 		return apipb.ListCostCentersResponse_builder{}.Build(), nil
 	}
 	return apipb.ListCostCentersResponse_builder{

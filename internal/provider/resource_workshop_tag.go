@@ -29,13 +29,9 @@ var _ resource.ResourceWithIdentity = &TagResource{}
 var _ list.ListResource = &TagResource{}
 var _ list.ListResourceWithConfigure = &TagResource{}
 
-var (
-	// errGroupNotFound is returned when no group matches a supplied identifier.
-	errGroupNotFound = errors.New("group not found")
-	// errNamedTargetNotFound is returned when no department or cost center has a
-	// supplied name.
-	errNamedTargetNotFound = errors.New("not found")
-)
+// errNotFound is returned when no group, department or cost center matches a
+// supplied identifier.
+var errNotFound = errors.New("not found")
 
 func NewTagResource() resource.Resource {
 	return &TagResource{}
@@ -153,13 +149,8 @@ func (r *TagResource) Configure(ctx context.Context, req resource.ConfigureReque
 
 // modelGroupRefs collects the group references declared in the model.
 func modelGroupRefs(ctx context.Context, data TagResourceModel, diags *diag.Diagnostics) []groupRef {
-	var names, idpIDs []string
-	if !data.GroupNames.IsNull() && !data.GroupNames.IsUnknown() {
-		diags.Append(data.GroupNames.ElementsAs(ctx, &names, false)...)
-	}
-	if !data.GroupIdpIds.IsNull() && !data.GroupIdpIds.IsUnknown() {
-		diags.Append(data.GroupIdpIds.ElementsAs(ctx, &idpIDs, false)...)
-	}
+	names := setStrings(ctx, data.GroupNames, diags)
+	idpIDs := setStrings(ctx, data.GroupIdpIds, diags)
 
 	refs := make([]groupRef, 0, len(names)+len(idpIDs))
 	for _, n := range names {
@@ -172,7 +163,7 @@ func modelGroupRefs(ctx context.Context, data TagResourceModel, diags *diag.Diag
 }
 
 // resolveGroup looks up the single group matching ref. It returns
-// errGroupNotFound if no group matches, and an error if more than one does.
+// errNotFound if no group matches, and an error if more than one does.
 func (r *TagResource) resolveGroup(ctx context.Context, ref groupRef) (*apipb.Group, error) {
 	filter := fmt.Sprintf("%s = %q", ref.field, ref.value)
 	groups, err := collectPages(func(page int) ([]*apipb.Group, bool, error) {
@@ -211,7 +202,7 @@ func (r *TagResource) resolveGroup(ctx context.Context, ref groupRef) (*apipb.Gr
 
 	switch len(matches) {
 	case 0:
-		return nil, fmt.Errorf("%w: no group with %s %q", errGroupNotFound, ref.field, ref.value)
+		return nil, fmt.Errorf("%w: no group with %s %q", errNotFound, ref.field, ref.value)
 	case 1:
 		return matches[0], nil
 	default:
@@ -294,18 +285,17 @@ func (r *TagResource) namedKinds() []namedKind {
 	}
 }
 
-// names returns the names of this kind declared in the model.
-func (k namedKind) names(ctx context.Context, data *TagResourceModel, diags *diag.Diagnostics) []string {
-	set := *k.attr(data)
-	var names []string
-	if !set.IsNull() && !set.IsUnknown() {
-		diags.Append(set.ElementsAs(ctx, &names, false)...)
+// setStrings returns the elements of s, or nil if s is null or unknown.
+func setStrings(ctx context.Context, s types.Set, diags *diag.Diagnostics) []string {
+	var out []string
+	if !s.IsNull() && !s.IsUnknown() {
+		diags.Append(s.ElementsAs(ctx, &out, false)...)
 	}
-	return names
+	return out
 }
 
 // resolve looks up the target with the given name. It returns
-// errNamedTargetNotFound if no directory user has that name.
+// errNotFound if no directory user has that name.
 func (k namedKind) resolve(ctx context.Context, name string) (namedTarget, error) {
 	filter := fmt.Sprintf("name = %q", name)
 	targets, err := collectPages(func(page int) ([]namedTarget, bool, error) {
@@ -324,7 +314,7 @@ func (k namedKind) resolve(ctx context.Context, name string) (namedTarget, error
 			return t, nil
 		}
 	}
-	return namedTarget{}, fmt.Errorf("%w: no directory user has %s %q", errNamedTargetNotFound, k.noun, name)
+	return namedTarget{}, fmt.Errorf("%w: no directory user has %s %q", errNotFound, k.noun, name)
 }
 
 // setTag adds (present) or removes (!present) tag from the target. It is a
@@ -400,7 +390,7 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 	}
 	var named []resolvedNamed
 	for _, k := range r.namedKinds() {
-		names := k.names(ctx, &data, &resp.Diagnostics)
+		names := setStrings(ctx, *k.attr(&data), &resp.Diagnostics)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -506,7 +496,7 @@ func (r *TagResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 	var names, idpIDs []string
 	for _, ref := range refs {
 		g, err := r.resolveGroup(ctx, ref)
-		if errors.Is(err, errGroupNotFound) {
+		if errors.Is(err, errNotFound) {
 			continue
 		}
 		if err != nil {
@@ -527,9 +517,9 @@ func (r *TagResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 	// Reconcile department and cost center assignments the same way.
 	for _, k := range r.namedKinds() {
 		var kept []string
-		for _, name := range k.names(ctx, &data, &resp.Diagnostics) {
+		for _, name := range setStrings(ctx, *k.attr(&data), &resp.Diagnostics) {
 			t, err := k.resolve(ctx, name)
-			if errors.Is(err, errNamedTargetNotFound) {
+			if errors.Is(err, errNotFound) {
 				continue
 			}
 			if err != nil {
@@ -617,7 +607,7 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 		for _, ref := range refs {
 			g, err := r.resolveGroup(ctx, ref)
 			if err != nil {
-				if skipMissing && errors.Is(err, errGroupNotFound) {
+				if skipMissing && errors.Is(err, errNotFound) {
 					continue
 				}
 				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve group %s %q: %v", ref.field, ref.value, err))
@@ -649,8 +639,8 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 	}
 	var namedDiffs []namedDiff
 	for _, k := range r.namedKinds() {
-		planNames := k.names(ctx, &plan, &resp.Diagnostics)
-		stateNames := k.names(ctx, &state, &resp.Diagnostics)
+		planNames := setStrings(ctx, *k.attr(&plan), &resp.Diagnostics)
+		stateNames := setStrings(ctx, *k.attr(&state), &resp.Diagnostics)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -668,7 +658,7 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 				continue
 			}
 			t, err := k.resolve(ctx, name)
-			if errors.Is(err, errNamedTargetNotFound) {
+			if errors.Is(err, errNotFound) {
 				continue
 			}
 			if err != nil {
@@ -737,7 +727,7 @@ func (r *TagResource) Delete(ctx context.Context, req resource.DeleteRequest, re
 	tag := data.Name.ValueString()
 	for _, ref := range refs {
 		g, err := r.resolveGroup(ctx, ref)
-		if errors.Is(err, errGroupNotFound) {
+		if errors.Is(err, errNotFound) {
 			// Group is already gone; nothing to unassign.
 			continue
 		}
