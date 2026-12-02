@@ -209,6 +209,8 @@ type fakeNamedTagClient struct {
 	departments map[string][]string
 	costCenters map[string][]string
 	updates     map[string][]string
+
+	failCostCenterUpdates bool
 }
 
 func filterName(filter string) (string, error) {
@@ -267,6 +269,9 @@ func (f *fakeNamedTagClient) UpdateDepartmentTags(ctx context.Context, in *apipb
 }
 
 func (f *fakeNamedTagClient) UpdateCostCenterTags(ctx context.Context, in *apipb.UpdateCostCenterTagsRequest, _ ...grpc.CallOption) (*apipb.UpdateCostCenterTagsResponse, error) {
+	if f.failCostCenterUpdates {
+		return nil, errors.New("update failed")
+	}
 	f.record("cost center", f.costCenters, in.GetName(), in.GetTags())
 	return apipb.UpdateCostCenterTagsResponse_builder{}.Build(), nil
 }
@@ -390,6 +395,44 @@ func TestTagReadDropsDriftedNamedTargets(t *testing.T) {
 	}
 	if !final.DepartmentNames.Equal(nameSet("Engineering")) {
 		t.Errorf("department_names: got %v, want [Engineering]", final.DepartmentNames)
+	}
+	if !final.CostCenterNames.Equal(nameSet("CC-100")) {
+		t.Errorf("cost_center_names: got %v, want [CC-100]", final.CostCenterNames)
+	}
+}
+
+// TestTagUpdatePartialFailureKeepsAllNames checks that when a cost center
+// write fails after a department write lands, state still lists the new
+// department and the dropped ones, so a later Read and apply can manage them.
+func TestTagUpdatePartialFailureKeepsAllNames(t *testing.T) {
+	ctx := context.Background()
+	fake := &fakeNamedTagClient{
+		departments:           map[string][]string{"Engineering": {}, "Sales": {"prod"}},
+		costCenters:           map[string][]string{"CC-100": {}},
+		failCostCenterUpdates: true,
+	}
+	r := &TagResource{client: fake}
+
+	plan := testTagModel("prod")
+	plan.DepartmentNames = nameSet("Engineering")
+	plan.CostCenterNames = nameSet("CC-100")
+	state := testTagModel("prod")
+	state.DepartmentNames = nameSet("Sales")
+
+	resp := callTagUpdate(t, r, plan, state)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected an error from the failed cost center write")
+	}
+	if !reflect.DeepEqual(fake.departments["Engineering"], []string{"prod"}) {
+		t.Fatalf("Engineering tags: got %v, want [prod]", fake.departments["Engineering"])
+	}
+
+	var final TagResourceModel
+	if diags := resp.State.Get(ctx, &final); diags.HasError() {
+		t.Fatalf("reading final state: %v", diags)
+	}
+	if !final.DepartmentNames.Equal(nameSet("Engineering", "Sales")) {
+		t.Errorf("department_names: got %v, want [Engineering Sales]", final.DepartmentNames)
 	}
 	if !final.CostCenterNames.Equal(nameSet("CC-100")) {
 		t.Errorf("cost_center_names: got %v, want [CC-100]", final.CostCenterNames)

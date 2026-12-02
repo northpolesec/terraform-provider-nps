@@ -577,6 +577,12 @@ func stringSetOrNull(ctx context.Context, values []string, diags *diag.Diagnosti
 	return set
 }
 
+// unionSets returns the strings in a or b, or a null set if there are none.
+func unionSets(ctx context.Context, a, b types.Set, diags *diag.Diagnostics) types.Set {
+	all := append(setStrings(ctx, a, diags), setStrings(ctx, b, diags)...)
+	return stringSetOrNull(ctx, slices.Compact(slices.Sorted(slices.Values(all))), diags)
+}
+
 func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, state TagResourceModel
 
@@ -690,6 +696,18 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 		}
 	}
 	if resp.Diagnostics.HasError() {
+		// Some writes may have landed. Keep every name from plan and prior state,
+		// so the next Read checks each target and keeps only those with the tag.
+		// Recording only the prior state would leave a target that just gained
+		// the tag unmanaged.
+		partial := plan
+		partial.GroupNames = unionSets(ctx, plan.GroupNames, state.GroupNames, &resp.Diagnostics)
+		partial.GroupIdpIds = unionSets(ctx, plan.GroupIdpIds, state.GroupIdpIds, &resp.Diagnostics)
+		for _, k := range r.namedKinds() {
+			*k.attr(&partial) = unionSets(ctx, *k.attr(&plan), *k.attr(&state), &resp.Diagnostics)
+		}
+		resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: plan.Name})...)
+		resp.Diagnostics.Append(resp.State.Set(ctx, &partial)...)
 		return
 	}
 
