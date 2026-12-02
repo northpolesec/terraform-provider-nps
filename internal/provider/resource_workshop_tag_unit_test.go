@@ -165,47 +165,6 @@ func TestTagUpdateRenameErrorSurfacesDiagnostic(t *testing.T) {
 	}
 }
 
-// TestTagUpdateCommitsRenameBeforeWrites is the regression test for a rename
-// that succeeded and was then thrown away. RenameTag has no undo, so a later
-// write failure must not leave state pointing at the old name: the next
-// refresh would look that name up, find nothing, drop the resource from
-// state, and leave the renamed tag orphaned.
-func TestTagUpdateCommitsRenameBeforeWrites(t *testing.T) {
-	ctx := context.Background()
-	fake := &fakeNamedTagClient{
-		costCenters:           map[string][]string{"CC-100": {}},
-		failCostCenterUpdates: true,
-	}
-	r := &TagResource{client: fake}
-
-	plan := testTagModel("prod")
-	plan.CostCenterNames = nameSet("CC-100")
-
-	resp := callTagUpdate(t, r, plan, testTagModel("production"))
-	if !resp.Diagnostics.HasError() {
-		t.Fatal("expected the cost center failure to surface as an error")
-	}
-	if fake.renameCalls != 1 {
-		t.Fatalf("RenameTag calls = %d, want 1", fake.renameCalls)
-	}
-
-	var final TagResourceModel
-	if diags := resp.State.Get(ctx, &final); diags.HasError() {
-		t.Fatalf("reading final state: %v", diags)
-	}
-	if final.Name.ValueString() != "prod" {
-		t.Errorf("state name: got %q, want the new name so the tag is not orphaned", final.Name.ValueString())
-	}
-
-	var identity TagIdentityModel
-	if diags := resp.Identity.Get(ctx, &identity); diags.HasError() {
-		t.Fatalf("reading identity: %v", diags)
-	}
-	if identity.Name.ValueString() != "prod" {
-		t.Errorf("identity name: got %q, want the new name", identity.Name.ValueString())
-	}
-}
-
 // fakeNamedTagClient records each update under "<kind> <name>". With meet
 // set, each ListDepartments call reads, then waits for a second concurrent
 // call, or for meetTimeout, before it returns.
@@ -464,8 +423,10 @@ func TestTagReadDropsDriftedNamedTargets(t *testing.T) {
 }
 
 // TestTagUpdatePartialFailureKeepsAllNames checks that when a cost center
-// write fails after a department write lands, state still lists the new
-// department and the dropped ones, so a later Read and apply can manage them.
+// write fails after a rename and a department write land, state keeps the new
+// name and lists the new department and the dropped ones, so a later Read and
+// apply can manage them. RenameTag has no undo, so state on the old name would
+// orphan the renamed tag.
 func TestTagUpdatePartialFailureKeepsAllNames(t *testing.T) {
 	ctx := context.Background()
 	fake := &fakeNamedTagClient{
@@ -478,12 +439,15 @@ func TestTagUpdatePartialFailureKeepsAllNames(t *testing.T) {
 	plan := testTagModel("prod")
 	plan.DepartmentNames = nameSet("Engineering")
 	plan.CostCenterNames = nameSet("CC-100")
-	state := testTagModel("prod")
+	state := testTagModel("production")
 	state.DepartmentNames = nameSet("Sales")
 
 	resp := callTagUpdate(t, r, plan, state)
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected an error from the failed cost center write")
+	}
+	if fake.renameCalls != 1 {
+		t.Fatalf("RenameTag calls = %d, want 1", fake.renameCalls)
 	}
 	if !reflect.DeepEqual(fake.departments["Engineering"], []string{"prod"}) {
 		t.Fatalf("Engineering tags: got %v, want [prod]", fake.departments["Engineering"])
@@ -498,5 +462,16 @@ func TestTagUpdatePartialFailureKeepsAllNames(t *testing.T) {
 	}
 	if !final.CostCenterNames.Equal(nameSet("CC-100")) {
 		t.Errorf("cost_center_names: got %v, want [CC-100]", final.CostCenterNames)
+	}
+	if final.Name.ValueString() != "prod" {
+		t.Errorf("state name: got %q, want prod", final.Name.ValueString())
+	}
+
+	var identity TagIdentityModel
+	if diags := resp.Identity.Get(ctx, &identity); diags.HasError() {
+		t.Fatalf("reading identity: %v", diags)
+	}
+	if identity.Name.ValueString() != "prod" {
+		t.Errorf("identity name: got %q, want prod", identity.Name.ValueString())
 	}
 }

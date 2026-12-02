@@ -656,20 +656,6 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 			return
 		}
 		tflog.Info(ctx, fmt.Sprintf("Renamed tag %q to %q", state.Name.ValueString(), plan.Name.ValueString()))
-
-		// Commit the new name straight away, keeping the group assignments from
-		// prior state. The rename has already happened and there is no undo, so
-		// if a write below fails we must still leave state
-		// pointing at the name the tag now has: otherwise the next refresh looks
-		// up the old name, finds nothing, drops the resource from state, and
-		// leaves the renamed tag orphaned. Read reconciles the group lists
-		// against the server, so a stale list here is recovered on the next plan.
-		state.Name = plan.Name
-		resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: plan.Name})...)
-		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
 	}
 
 	tag := plan.Name.ValueString()
@@ -703,24 +689,20 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 			}
 		}
 	}
+	final := plan
 	if resp.Diagnostics.HasError() {
 		// Some writes may have landed. Keep every name from plan and prior state,
 		// so the next Read checks each target and keeps only those with the tag.
 		// Recording only the prior state would leave a target that just gained
 		// the tag unmanaged.
-		partial := plan
-		partial.GroupNames = unionSets(ctx, plan.GroupNames, state.GroupNames, &resp.Diagnostics)
-		partial.GroupIdpIds = unionSets(ctx, plan.GroupIdpIds, state.GroupIdpIds, &resp.Diagnostics)
+		final.GroupNames = unionSets(ctx, plan.GroupNames, state.GroupNames, &resp.Diagnostics)
+		final.GroupIdpIds = unionSets(ctx, plan.GroupIdpIds, state.GroupIdpIds, &resp.Diagnostics)
 		for _, k := range r.namedKinds() {
-			*k.attr(&partial) = unionSets(ctx, *k.attr(&plan), *k.attr(&state), &resp.Diagnostics)
+			*k.attr(&final) = unionSets(ctx, *k.attr(&plan), *k.attr(&state), &resp.Diagnostics)
 		}
-		resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: plan.Name})...)
-		resp.Diagnostics.Append(resp.State.Set(ctx, &partial)...)
-		return
 	}
-
 	resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: plan.Name})...)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
 
 func (r *TagResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
