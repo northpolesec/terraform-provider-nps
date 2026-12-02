@@ -33,10 +33,11 @@ var _ list.ListResourceWithConfigure = &TagResource{}
 var errNotFound = errors.New("not found")
 
 // tagWriteMu serializes every read-modify-write of a group, department or
-// cost center tag list in this provider process. Workshop only replaces a
+// cost center tag list in this provider process, and every RenameTag and
+// DeleteTag, which rewrite those lists on the server. Workshop only replaces a
 // whole tag list, so two tag resources that share a target and apply in
 // parallel would otherwise each write back the list they read and drop the
-// other's tag.
+// other's tag, or put back a tag that was just renamed or deleted.
 // ponytail: one lock for all targets, so tag writes run one at a time, and it
 // does not cover other Terraform runs or the Workshop UI. Upgrade to per-target
 // locks if applies get slow, or to add/remove tag RPCs in Workshop.
@@ -490,11 +491,16 @@ func (r *TagResource) rollbackCreate(ctx context.Context, tag string, assigned [
 			tflog.Warn(ctx, fmt.Sprintf("rollback: failed to unassign tag from group %s %q: %v", ref.field, ref.value, err))
 		}
 	}
-	if _, err := r.client.DeleteTag(ctx, apipb.DeleteTagRequest_builder{
-		Tag: proto.String(tag),
-	}.Build()); err != nil {
+	if err := r.deleteTag(ctx, tag); err != nil {
 		tflog.Warn(ctx, fmt.Sprintf("rollback: failed to delete tag %q: %v", tag, err))
 	}
+}
+
+func (r *TagResource) deleteTag(ctx context.Context, tag string) error {
+	tagWriteMu.Lock()
+	defer tagWriteMu.Unlock()
+	_, err := r.client.DeleteTag(ctx, apipb.DeleteTagRequest_builder{Tag: proto.String(tag)}.Build())
+	return err
 }
 
 func (r *TagResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -648,10 +654,13 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 	// undo. RenameTag preserves every assignment, rule and setting attached to
 	// the tag; replacing the resource instead would discard all of them.
 	if !plan.Name.Equal(state.Name) {
-		if _, err := r.client.RenameTag(ctx, apipb.RenameTagRequest_builder{
+		tagWriteMu.Lock()
+		_, err := r.client.RenameTag(ctx, apipb.RenameTagRequest_builder{
 			Tag:    proto.String(state.Name.ValueString()),
 			NewTag: proto.String(plan.Name.ValueString()),
-		}.Build()); err != nil {
+		}.Build())
+		tagWriteMu.Unlock()
+		if err != nil {
 			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to rename tag %q to %q: %v", state.Name.ValueString(), plan.Name.ValueString(), err))
 			return
 		}
@@ -729,10 +738,7 @@ func (r *TagResource) Delete(ctx context.Context, req resource.DeleteRequest, re
 	}
 
 	// DeleteTag also removes the tag from every department and cost center.
-	_, err := r.client.DeleteTag(ctx, apipb.DeleteTagRequest_builder{
-		Tag: proto.String(tag),
-	}.Build())
-	if err != nil && !isDeleteNoOp(err) {
+	if err := r.deleteTag(ctx, tag); err != nil && !isDeleteNoOp(err) {
 		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to delete tag: %v", err))
 		return
 	}
