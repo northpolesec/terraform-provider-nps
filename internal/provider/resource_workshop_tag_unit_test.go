@@ -202,9 +202,7 @@ func TestTagUpdateCommitsRenameBeforeGroupWork(t *testing.T) {
 	}
 }
 
-// fakeNamedTagClient serves the department and cost center list and update
-// calls from in-memory name -> tags maps. It records each update under
-// "<kind> <name>".
+// fakeNamedTagClient records each update under "<kind> <name>".
 type fakeNamedTagClient struct {
 	fakeTagClient
 
@@ -213,7 +211,6 @@ type fakeNamedTagClient struct {
 	updates     map[string][]string
 }
 
-// filterName returns the name in a `name = "..."` filter.
 func filterName(filter string) (string, error) {
 	quoted, ok := strings.CutPrefix(filter, "name = ")
 	if !ok {

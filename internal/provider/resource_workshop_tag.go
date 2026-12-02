@@ -29,8 +29,6 @@ var _ resource.ResourceWithIdentity = &TagResource{}
 var _ list.ListResource = &TagResource{}
 var _ list.ListResourceWithConfigure = &TagResource{}
 
-// errNotFound is returned when no group, department or cost center matches a
-// supplied identifier.
 var errNotFound = errors.New("not found")
 
 func NewTagResource() resource.Resource {
@@ -218,8 +216,6 @@ type namedTarget struct {
 	tags []string
 }
 
-// namedKind holds the model attribute and API calls for one kind of named
-// target.
 type namedKind struct {
 	noun   string
 	attr   func(*TagResourceModel) *types.Set
@@ -227,7 +223,6 @@ type namedKind struct {
 	update func(ctx context.Context, name string, tags []string) error
 }
 
-// namedKinds returns the department and cost center kinds.
 func (r *TagResource) namedKinds() []namedKind {
 	return []namedKind{
 		{
@@ -285,7 +280,6 @@ func (r *TagResource) namedKinds() []namedKind {
 	}
 }
 
-// setStrings returns the elements of s, or nil if s is null or unknown.
 func setStrings(ctx context.Context, s types.Set, diags *diag.Diagnostics) []string {
 	var out []string
 	if !s.IsNull() && !s.IsUnknown() {
@@ -294,8 +288,6 @@ func setStrings(ctx context.Context, s types.Set, diags *diag.Diagnostics) []str
 	return out
 }
 
-// resolve looks up the target with the given name. It returns
-// errNotFound if no directory user has that name.
 func (k namedKind) resolve(ctx context.Context, name string) (namedTarget, error) {
 	filter := fmt.Sprintf("name = %q", name)
 	targets, err := collectPages(func(page int) ([]namedTarget, bool, error) {
@@ -317,8 +309,6 @@ func (k namedKind) resolve(ctx context.Context, name string) (namedTarget, error
 	return namedTarget{}, fmt.Errorf("%w: no directory user has %s %q", errNotFound, k.noun, name)
 }
 
-// setTag adds (present) or removes (!present) tag from the target. It is a
-// no-op if the target is already in the desired state.
 func (k namedKind) setTag(ctx context.Context, t namedTarget, tag string, present bool) error {
 	newTags, changed := withTag(t.tags, tag, present)
 	if !changed {
@@ -514,7 +504,6 @@ func (r *TagResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 		}
 	}
 
-	// Reconcile department and cost center assignments the same way.
 	for _, k := range r.namedKinds() {
 		var kept []string
 		for _, name := range setStrings(ctx, *k.attr(&data), &resp.Diagnostics) {
