@@ -4,6 +4,10 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
+	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -77,9 +81,11 @@ func callTagUpdate(t *testing.T, r *TagResource, plan, state TagResourceModel) *
 
 func testTagModel(name string) TagResourceModel {
 	return TagResourceModel{
-		Name:        types.StringValue(name),
-		GroupNames:  types.SetNull(types.StringType),
-		GroupIdpIds: types.SetNull(types.StringType),
+		Name:            types.StringValue(name),
+		GroupNames:      types.SetNull(types.StringType),
+		GroupIdpIds:     types.SetNull(types.StringType),
+		DepartmentNames: types.SetNull(types.StringType),
+		CostCenterNames: types.SetNull(types.StringType),
 	}
 }
 
@@ -193,5 +199,212 @@ func TestTagUpdateCommitsRenameBeforeGroupWork(t *testing.T) {
 	}
 	if identity.Name.ValueString() != "prod" {
 		t.Errorf("identity name: got %q, want the new name", identity.Name.ValueString())
+	}
+}
+
+// fakeNamedTagClient serves the department and cost center list and update
+// calls from in-memory name -> tags maps. It records each update under
+// "<kind> <name>".
+type fakeNamedTagClient struct {
+	fakeTagClient
+
+	departments map[string][]string
+	costCenters map[string][]string
+	updates     map[string][]string
+}
+
+// filterName returns the name in a `name = "..."` filter.
+func filterName(filter string) (string, error) {
+	quoted, ok := strings.CutPrefix(filter, "name = ")
+	if !ok {
+		return "", fmt.Errorf("unexpected filter %q", filter)
+	}
+	return strconv.Unquote(quoted)
+}
+
+func (f *fakeNamedTagClient) record(kind string, targets map[string][]string, name string, tags []string) {
+	if f.updates == nil {
+		f.updates = map[string][]string{}
+	}
+	f.updates[kind+" "+name] = tags
+	targets[name] = tags
+}
+
+func (f *fakeNamedTagClient) ListDepartments(ctx context.Context, in *apipb.ListDepartmentsRequest, _ ...grpc.CallOption) (*apipb.ListDepartmentsResponse, error) {
+	name, err := filterName(in.GetFilter())
+	if err != nil {
+		return nil, err
+	}
+	tags, ok := f.departments[name]
+	if !ok || in.GetPage() > 1 {
+		return apipb.ListDepartmentsResponse_builder{}.Build(), nil
+	}
+	return apipb.ListDepartmentsResponse_builder{
+		Departments: []*apipb.Department{apipb.Department_builder{Name: name, Tags: tags}.Build()},
+	}.Build(), nil
+}
+
+func (f *fakeNamedTagClient) ListCostCenters(ctx context.Context, in *apipb.ListCostCentersRequest, _ ...grpc.CallOption) (*apipb.ListCostCentersResponse, error) {
+	name, err := filterName(in.GetFilter())
+	if err != nil {
+		return nil, err
+	}
+	tags, ok := f.costCenters[name]
+	if !ok || in.GetPage() > 1 {
+		return apipb.ListCostCentersResponse_builder{}.Build(), nil
+	}
+	return apipb.ListCostCentersResponse_builder{
+		CostCenters: []*apipb.CostCenter{apipb.CostCenter_builder{Name: name, Tags: tags}.Build()},
+	}.Build(), nil
+}
+
+func (f *fakeNamedTagClient) ListTags(ctx context.Context, in *apipb.ListTagsRequest, _ ...grpc.CallOption) (*apipb.ListTagsResponse, error) {
+	return apipb.ListTagsResponse_builder{
+		Tags: []*apipb.TagStats{apipb.TagStats_builder{Tag: "prod"}.Build()},
+	}.Build(), nil
+}
+
+func (f *fakeNamedTagClient) UpdateDepartmentTags(ctx context.Context, in *apipb.UpdateDepartmentTagsRequest, _ ...grpc.CallOption) (*apipb.UpdateDepartmentTagsResponse, error) {
+	f.record("department", f.departments, in.GetName(), in.GetTags())
+	return apipb.UpdateDepartmentTagsResponse_builder{}.Build(), nil
+}
+
+func (f *fakeNamedTagClient) UpdateCostCenterTags(ctx context.Context, in *apipb.UpdateCostCenterTagsRequest, _ ...grpc.CallOption) (*apipb.UpdateCostCenterTagsResponse, error) {
+	f.record("cost center", f.costCenters, in.GetName(), in.GetTags())
+	return apipb.UpdateCostCenterTagsResponse_builder{}.Build(), nil
+}
+
+func nameSet(names ...string) types.Set {
+	values := make([]attr.Value, 0, len(names))
+	for _, n := range names {
+		values = append(values, types.StringValue(n))
+	}
+	return types.SetValueMust(types.StringType, values)
+}
+
+// TestTagUpdateReconcilesNamedTargets checks that an update adds the tag to a
+// new department or cost center while keeping its other tags, removes it from
+// a dropped one while keeping its other tags, and leaves one that already has
+// the tag alone. A department and a cost center share the name "Engineering"
+// to catch a write to the wrong kind.
+func TestTagUpdateReconcilesNamedTargets(t *testing.T) {
+	fake := &fakeNamedTagClient{
+		departments: map[string][]string{
+			"Engineering": {"laptops"},
+			"Sales":       {"prod", "crm"},
+			"Finance":     {"prod"},
+		},
+		costCenters: map[string][]string{
+			"Engineering": {"prod"},
+			"CC-100":      {},
+			"CC-200":      {"prod", "audit"},
+		},
+	}
+	r := &TagResource{client: fake}
+
+	plan := testTagModel("prod")
+	plan.DepartmentNames = nameSet("Engineering", "Finance")
+	plan.CostCenterNames = nameSet("CC-100")
+	state := testTagModel("prod")
+	state.DepartmentNames = nameSet("Sales", "Finance")
+	state.CostCenterNames = nameSet("CC-200")
+
+	resp := callTagUpdate(t, r, plan, state)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error diags: %v", resp.Diagnostics)
+	}
+	want := map[string][]string{
+		"department Engineering": {"laptops", "prod"},
+		"department Sales":       {"crm"},
+		"cost center CC-100":     {"prod"},
+		"cost center CC-200":     {"audit"},
+	}
+	if !reflect.DeepEqual(fake.updates, want) {
+		t.Errorf("update calls: got %v, want %v", fake.updates, want)
+	}
+}
+
+// TestTagUpdateMissingNamedTargetWritesNothing checks that a planned
+// department or cost center with no users fails the update before any
+// department or cost center is changed.
+func TestTagUpdateMissingNamedTargetWritesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		departments, costCenter types.Set
+	}{
+		{"department", nameSet("Enginering"), nameSet("CC-100")},
+		{"cost center", nameSet("Engineering"), nameSet("CC-10O")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeNamedTagClient{
+				departments: map[string][]string{"Engineering": {}, "Sales": {"prod"}},
+				costCenters: map[string][]string{"CC-100": {}, "CC-200": {"prod"}},
+			}
+			r := &TagResource{client: fake}
+
+			plan := testTagModel("prod")
+			plan.DepartmentNames = tc.departments
+			plan.CostCenterNames = tc.costCenter
+			state := testTagModel("prod")
+			state.DepartmentNames = nameSet("Sales")
+			state.CostCenterNames = nameSet("CC-200")
+
+			resp := callTagUpdate(t, r, plan, state)
+			if !resp.Diagnostics.HasError() {
+				t.Fatalf("expected an error for a %s that does not exist", tc.name)
+			}
+			if len(fake.updates) != 0 {
+				t.Errorf("nothing may change when one target fails to resolve; got %v", fake.updates)
+			}
+		})
+	}
+}
+
+// TestTagReadDropsDriftedNamedTargets checks that Read keeps only the
+// departments and cost centers that still exist and still carry the tag.
+func TestTagReadDropsDriftedNamedTargets(t *testing.T) {
+	ctx := context.Background()
+	fake := &fakeNamedTagClient{
+		departments: map[string][]string{
+			"Engineering": {"prod"},
+			"Sales":       {"crm"},
+		},
+		costCenters: map[string][]string{
+			"CC-100": {"prod"},
+			"CC-200": {},
+		},
+	}
+	r := &TagResource{client: fake}
+
+	state := testTagModel("prod")
+	state.DepartmentNames = nameSet("Engineering", "Sales", "Gone")
+	state.CostCenterNames = nameSet("CC-100", "CC-200", "CC-999")
+
+	var sResp resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sResp)
+	var iResp resource.IdentitySchemaResponse
+	r.IdentitySchema(ctx, resource.IdentitySchemaRequest{}, &iResp)
+	req := resource.ReadRequest{State: tfsdk.State{Schema: sResp.Schema}}
+	if diags := req.State.Set(ctx, state); diags.HasError() {
+		t.Fatalf("failed to build state: %v", diags)
+	}
+	resp := &resource.ReadResponse{
+		State:    tfsdk.State{Schema: sResp.Schema},
+		Identity: &tfsdk.ResourceIdentity{Schema: iResp.IdentitySchema},
+	}
+	r.Read(ctx, req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error diags: %v", resp.Diagnostics)
+	}
+
+	var final TagResourceModel
+	if diags := resp.State.Get(ctx, &final); diags.HasError() {
+		t.Fatalf("reading final state: %v", diags)
+	}
+	if !final.DepartmentNames.Equal(nameSet("Engineering")) {
+		t.Errorf("department_names: got %v, want [Engineering]", final.DepartmentNames)
+	}
+	if !final.CostCenterNames.Equal(nameSet("CC-100")) {
+		t.Errorf("cost_center_names: got %v, want [CC-100]", final.CostCenterNames)
 	}
 }

@@ -29,8 +29,13 @@ var _ resource.ResourceWithIdentity = &TagResource{}
 var _ list.ListResource = &TagResource{}
 var _ list.ListResourceWithConfigure = &TagResource{}
 
-// errGroupNotFound is returned when no group matches a supplied identifier.
-var errGroupNotFound = errors.New("group not found")
+var (
+	// errGroupNotFound is returned when no group matches a supplied identifier.
+	errGroupNotFound = errors.New("group not found")
+	// errNamedTargetNotFound is returned when no department or cost center has a
+	// supplied name.
+	errNamedTargetNotFound = errors.New("not found")
+)
 
 func NewTagResource() resource.Resource {
 	return &TagResource{}
@@ -52,9 +57,11 @@ type TagIdentityModel struct {
 
 // TagResourceModel describes the resource data model.
 type TagResourceModel struct {
-	Name        types.String `tfsdk:"name"`
-	GroupNames  types.Set    `tfsdk:"group_names"`
-	GroupIdpIds types.Set    `tfsdk:"group_idp_ids"`
+	Name            types.String `tfsdk:"name"`
+	GroupNames      types.Set    `tfsdk:"group_names"`
+	GroupIdpIds     types.Set    `tfsdk:"group_idp_ids"`
+	DepartmentNames types.Set    `tfsdk:"department_names"`
+	CostCenterNames types.Set    `tfsdk:"cost_center_names"`
 }
 
 // groupRef identifies a directory group by one of its user-facing
@@ -90,13 +97,13 @@ func (r *TagResource) Metadata(ctx context.Context, req resource.MetadataRequest
 
 func (r *TagResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description:         "The nps_workshop_tag resource manages tags and their assignment to directory groups. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the nps_workshop_tag_order resource. A tag that is not in the ordering will not apply to any host. Use nps_workshop_tag_order to enable a tag and set its precedence relative to other tags.",
-		MarkdownDescription: "The `nps_workshop_tag` resource manages tags and their assignment to directory groups. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the `nps_workshop_tag_order` resource. A tag that is not in the ordering will not apply to any host. Use `nps_workshop_tag_order` to enable a tag and set its precedence relative to other tags.",
+		Description:         "The nps_workshop_tag resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the nps_workshop_tag_order resource. A tag that is not in the ordering will not apply to any host. Use nps_workshop_tag_order to enable a tag and set its precedence relative to other tags.",
+		MarkdownDescription: "The `nps_workshop_tag` resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the `nps_workshop_tag_order` resource. A tag that is not in the ordering will not apply to any host. Use `nps_workshop_tag_order` to enable a tag and set its precedence relative to other tags.",
 
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
-				Description:         "The name for this tag. Changing the name renames the tag in place: its group assignments, rules, sync settings and position in the tag ordering are all preserved.",
-				MarkdownDescription: "The name for this tag. Changing the name renames the tag in place: its group assignments, rules, sync settings and position in the tag ordering are all preserved.",
+				Description:         "The name for this tag. Changing the name renames the tag in place: its group, department and cost center assignments, rules, sync settings and position in the tag ordering are all preserved.",
+				MarkdownDescription: "The name for this tag. Changing the name renames the tag in place: its group, department and cost center assignments, rules, sync settings and position in the tag ordering are all preserved.",
 				Required:            true,
 			},
 			"group_names": schema.SetAttribute{
@@ -108,6 +115,18 @@ func (r *TagResource) Schema(ctx context.Context, req resource.SchemaRequest, re
 			"group_idp_ids": schema.SetAttribute{
 				Description:         "Identity-provider IDs of directory groups this tag should be assigned to. Resolved and merged the same way as group_names.",
 				MarkdownDescription: "Identity-provider IDs of directory groups this tag should be assigned to. Resolved and merged the same way as `group_names`.",
+				Optional:            true,
+				ElementType:         types.StringType,
+			},
+			"department_names": schema.SetAttribute{
+				Description:         "Names of departments this tag should be assigned to. Workshop derives departments from the department attribute of directory users, so a department exists only while at least one user has it. The provider merges this tag into the department's existing tags. A name that matches no department is an error.",
+				MarkdownDescription: "Names of departments this tag should be assigned to. Workshop derives departments from the department attribute of directory users, so a department exists only while at least one user has it. The provider merges this tag into the department's existing tags. A name that matches no department is an error.",
+				Optional:            true,
+				ElementType:         types.StringType,
+			},
+			"cost_center_names": schema.SetAttribute{
+				Description:         "Names of cost centers this tag should be assigned to. Workshop derives cost centers from the cost center attribute of directory users, so a cost center exists only while at least one user has it. The provider merges this tag into the cost center's existing tags. A name that matches no cost center is an error.",
+				MarkdownDescription: "Names of cost centers this tag should be assigned to. Workshop derives cost centers from the cost center attribute of directory users, so a cost center exists only while at least one user has it. The provider merges this tag into the cost center's existing tags. A name that matches no cost center is an error.",
 				Optional:            true,
 				ElementType:         types.StringType,
 			},
@@ -200,20 +219,143 @@ func (r *TagResource) resolveGroup(ctx context.Context, ref groupRef) (*apipb.Gr
 	}
 }
 
+// namedTarget is a department or cost center. Workshop derives both from an
+// attribute of directory users, keys their tags by name, and lists one only
+// while at least one user has it.
+type namedTarget struct {
+	name string
+	tags []string
+}
+
+// namedKind holds the model attribute and API calls for one kind of named
+// target.
+type namedKind struct {
+	noun   string
+	attr   func(*TagResourceModel) *types.Set
+	list   func(ctx context.Context, filter string, page int) ([]namedTarget, bool, error)
+	update func(ctx context.Context, name string, tags []string) error
+}
+
+// namedKinds returns the department and cost center kinds.
+func (r *TagResource) namedKinds() []namedKind {
+	return []namedKind{
+		{
+			noun: "department",
+			attr: func(m *TagResourceModel) *types.Set { return &m.DepartmentNames },
+			list: func(ctx context.Context, filter string, page int) ([]namedTarget, bool, error) {
+				ret, err := r.client.ListDepartments(ctx, apipb.ListDepartmentsRequest_builder{
+					Filter:   proto.String(filter),
+					PageSize: proto.Int32(int32(listPageSize)),
+					Page:     proto.Int32(int32(page)),
+				}.Build())
+				if err != nil {
+					return nil, false, err
+				}
+				var out []namedTarget
+				for _, d := range ret.GetDepartments() {
+					out = append(out, namedTarget{name: d.GetName(), tags: d.GetTags()})
+				}
+				return out, pageHasMore(len(out), ret.GetMore()), nil
+			},
+			update: func(ctx context.Context, name string, tags []string) error {
+				_, err := r.client.UpdateDepartmentTags(ctx, apipb.UpdateDepartmentTagsRequest_builder{
+					Name: proto.String(name),
+					Tags: tags,
+				}.Build())
+				return err
+			},
+		},
+		{
+			noun: "cost center",
+			attr: func(m *TagResourceModel) *types.Set { return &m.CostCenterNames },
+			list: func(ctx context.Context, filter string, page int) ([]namedTarget, bool, error) {
+				ret, err := r.client.ListCostCenters(ctx, apipb.ListCostCentersRequest_builder{
+					Filter:   proto.String(filter),
+					PageSize: proto.Int32(int32(listPageSize)),
+					Page:     proto.Int32(int32(page)),
+				}.Build())
+				if err != nil {
+					return nil, false, err
+				}
+				var out []namedTarget
+				for _, c := range ret.GetCostCenters() {
+					out = append(out, namedTarget{name: c.GetName(), tags: c.GetTags()})
+				}
+				return out, pageHasMore(len(out), ret.GetMore()), nil
+			},
+			update: func(ctx context.Context, name string, tags []string) error {
+				_, err := r.client.UpdateCostCenterTags(ctx, apipb.UpdateCostCenterTagsRequest_builder{
+					Name: proto.String(name),
+					Tags: tags,
+				}.Build())
+				return err
+			},
+		},
+	}
+}
+
+// names returns the names of this kind declared in the model.
+func (k namedKind) names(ctx context.Context, data *TagResourceModel, diags *diag.Diagnostics) []string {
+	set := *k.attr(data)
+	var names []string
+	if !set.IsNull() && !set.IsUnknown() {
+		diags.Append(set.ElementsAs(ctx, &names, false)...)
+	}
+	return names
+}
+
+// resolve looks up the target with the given name. It returns
+// errNamedTargetNotFound if no directory user has that name.
+func (k namedKind) resolve(ctx context.Context, name string) (namedTarget, error) {
+	filter := fmt.Sprintf("name = %q", name)
+	targets, err := collectPages(func(page int) ([]namedTarget, bool, error) {
+		return k.list(ctx, filter, page)
+	}, func(t namedTarget) string {
+		return t.name
+	})
+	if err != nil {
+		return namedTarget{}, fmt.Errorf("failed to list %ss with filter %q: %w", k.noun, filter, err)
+	}
+
+	// Match exactly, in case the server treats the filter as a substring or
+	// case-insensitive match. Names are unique within a kind.
+	for _, t := range targets {
+		if t.name == name {
+			return t, nil
+		}
+	}
+	return namedTarget{}, fmt.Errorf("%w: no directory user has %s %q", errNamedTargetNotFound, k.noun, name)
+}
+
+// setTag adds (present) or removes (!present) tag from the target. It is a
+// no-op if the target is already in the desired state.
+func (k namedKind) setTag(ctx context.Context, t namedTarget, tag string, present bool) error {
+	newTags, changed := withTag(t.tags, tag, present)
+	if !changed {
+		return nil
+	}
+	return k.update(ctx, t.name, newTags)
+}
+
+// withTag returns tags with tag added (present) or removed (!present), and
+// whether that changed anything.
+func withTag(tags []string, tag string, present bool) ([]string, bool) {
+	if slices.Contains(tags, tag) == present {
+		return tags, false
+	}
+	if present {
+		return append(slices.Clone(tags), tag), true
+	}
+	return slices.DeleteFunc(slices.Clone(tags), func(t string) bool { return t == tag }), true
+}
+
 // setGroupTag adds (present) or removes (!present) tag from the group,
 // preserving the group's other attributes. It is a no-op if the group is
 // already in the desired state.
 func (r *TagResource) setGroupTag(ctx context.Context, g *apipb.Group, tag string, present bool) error {
-	has := slices.Contains(g.GetTags(), tag)
-	if has == present {
+	newTags, changed := withTag(g.GetTags(), tag, present)
+	if !changed {
 		return nil
-	}
-
-	newTags := slices.Clone(g.GetTags())
-	if present {
-		newTags = append(newTags, tag)
-	} else {
-		newTags = slices.DeleteFunc(newTags, func(t string) bool { return t == tag })
 	}
 
 	// Echo the existing name and description back so UpdateGroup only mutates
@@ -240,8 +382,8 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 		return
 	}
 
-	// Pre-resolve every group before touching the backend so typos, missing
-	// groups, and ambiguous matches surface before we create the tag and
+	// Pre-resolve every target before touching the backend so typos, missing
+	// targets, and ambiguous matches surface before we create the tag and
 	// leave orphan state behind.
 	resolved := make([]resolvedGroupRef, 0, len(refs))
 	for _, ref := range refs {
@@ -251,6 +393,25 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 			return
 		}
 		resolved = append(resolved, resolvedGroupRef{ref, g})
+	}
+	type resolvedNamed struct {
+		kind   namedKind
+		target namedTarget
+	}
+	var named []resolvedNamed
+	for _, k := range r.namedKinds() {
+		names := k.names(ctx, &data, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		for _, name := range names {
+			t, err := k.resolve(ctx, name)
+			if err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve %s %q: %v", k.noun, name, err))
+				return
+			}
+			named = append(named, resolvedNamed{k, t})
+		}
 	}
 
 	tag := data.Name.ValueString()
@@ -273,6 +434,13 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 		}
 		assigned = append(assigned, rr)
 	}
+	for _, n := range named {
+		if err := n.kind.setTag(ctx, n.target, tag, true); err != nil {
+			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to %s %q: %v", n.kind.noun, n.target.name, err))
+			r.rollbackCreate(ctx, tag, assigned)
+			return
+		}
+	}
 
 	resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: data.Name})...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -280,9 +448,10 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 
 // rollbackCreate makes a best-effort attempt to undo a partially-applied
 // Create: it strips the tag from each group that was successfully assigned
-// and then deletes the tag itself. Failures are logged but not surfaced,
-// since the original Create error has already been recorded and a follow-up
-// terraform apply will reconcile any residue.
+// and then deletes the tag itself, which also removes it from every
+// department and cost center. Failures are logged but not surfaced, since the
+// original Create error has already been recorded and a follow-up terraform
+// apply will reconcile any residue.
 func (r *TagResource) rollbackCreate(ctx context.Context, tag string, assigned []resolvedGroupRef) {
 	for _, done := range assigned {
 		// Re-resolve so the group's current tag list is fresh; using the
@@ -353,6 +522,25 @@ func (r *TagResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 		case "idp_id":
 			idpIDs = append(idpIDs, ref.value)
 		}
+	}
+
+	// Reconcile department and cost center assignments the same way.
+	for _, k := range r.namedKinds() {
+		var kept []string
+		for _, name := range k.names(ctx, &data, &resp.Diagnostics) {
+			t, err := k.resolve(ctx, name)
+			if errors.Is(err, errNamedTargetNotFound) {
+				continue
+			}
+			if err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve %s %q: %v", k.noun, name, err))
+				return
+			}
+			if slices.Contains(t.tags, tag) {
+				kept = append(kept, name)
+			}
+		}
+		*k.attr(&data) = stringSetOrNull(ctx, kept, &resp.Diagnostics)
 	}
 
 	data.GroupNames = stringSetOrNull(ctx, names, &resp.Diagnostics)
@@ -452,6 +640,46 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 		return
 	}
 
+	// A department's or cost center's name is its identity, so they diff by
+	// name. Resolve the planned ones before any write so a missing target
+	// fails the whole update. Skip targets that are in state but gone.
+	type namedDiff struct {
+		kind        namedKind
+		add, remove []namedTarget
+	}
+	var namedDiffs []namedDiff
+	for _, k := range r.namedKinds() {
+		planNames := k.names(ctx, &plan, &resp.Diagnostics)
+		stateNames := k.names(ctx, &state, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		d := namedDiff{kind: k}
+		for _, name := range planNames {
+			t, err := k.resolve(ctx, name)
+			if err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve %s %q: %v", k.noun, name, err))
+				return
+			}
+			d.add = append(d.add, t)
+		}
+		for _, name := range stateNames {
+			if slices.Contains(planNames, name) {
+				continue
+			}
+			t, err := k.resolve(ctx, name)
+			if errors.Is(err, errNamedTargetNotFound) {
+				continue
+			}
+			if err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve %s %q: %v", k.noun, name, err))
+				return
+			}
+			d.remove = append(d.remove, t)
+		}
+		namedDiffs = append(namedDiffs, d)
+	}
+
 	tag := plan.Name.ValueString()
 
 	// Remove the tag from groups no longer in the plan.
@@ -467,6 +695,19 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 		if _, ok := stateSet[id]; !ok {
 			if err := r.setGroupTag(ctx, rr.g, tag, true); err != nil {
 				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to group %s %q: %v", rr.ref.field, rr.ref.value, err))
+			}
+		}
+	}
+	for _, d := range namedDiffs {
+		for _, t := range d.remove {
+			if err := d.kind.setTag(ctx, t, tag, false); err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to remove tag from %s %q: %v", d.kind.noun, t.name, err))
+			}
+		}
+		// setTag is a no-op for a target that already has the tag.
+		for _, t := range d.add {
+			if err := d.kind.setTag(ctx, t, tag, true); err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to %s %q: %v", d.kind.noun, t.name, err))
 			}
 		}
 	}
@@ -510,6 +751,7 @@ func (r *TagResource) Delete(ctx context.Context, req resource.DeleteRequest, re
 		}
 	}
 
+	// DeleteTag also removes the tag from every department and cost center.
 	_, err := r.client.DeleteTag(ctx, apipb.DeleteTagRequest_builder{
 		Tag: proto.String(tag),
 	}.Build())
@@ -573,9 +815,11 @@ func (r *TagResource) List(ctx context.Context, req list.ListRequest, stream *li
 
 			if req.IncludeResource {
 				result.Diagnostics.Append(result.Resource.Set(ctx, TagResourceModel{
-					Name:        types.StringValue(tagName),
-					GroupNames:  types.SetNull(types.StringType),
-					GroupIdpIds: types.SetNull(types.StringType),
+					Name:            types.StringValue(tagName),
+					GroupNames:      types.SetNull(types.StringType),
+					GroupIdpIds:     types.SetNull(types.StringType),
+					DepartmentNames: types.SetNull(types.StringType),
+					CostCenterNames: types.SetNull(types.StringType),
 				})...)
 			}
 
