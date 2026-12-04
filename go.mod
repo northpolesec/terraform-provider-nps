@@ -6,7 +6,7 @@ require (
 	buf.build/gen/go/northpolesec/protos/protocolbuffers/go v1.36.12-20261116191535-e644f3c915d0.2
 	buf.build/gen/go/northpolesec/workshop-api/grpc/go v1.6.2-20261124024534-f13035d1a271.1
 	buf.build/gen/go/northpolesec/workshop-api/protocolbuffers/go v1.36.12-20261124024534-f13035d1a271.2
-	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/hashicorp/terraform-plugin-framework v1.19.0
 	github.com/hashicorp/terraform-plugin-framework-validators v0.19.0
 	github.com/hashicorp/terraform-plugin-go v0.31.0
