@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/list"
@@ -29,8 +30,18 @@ var _ resource.ResourceWithIdentity = &TagResource{}
 var _ list.ListResource = &TagResource{}
 var _ list.ListResourceWithConfigure = &TagResource{}
 
-// errGroupNotFound is returned when no group matches a supplied identifier.
-var errGroupNotFound = errors.New("group not found")
+var errNotFound = errors.New("not found")
+
+// tagWriteMu serializes every read-modify-write of a group, department or
+// cost center tag list in this provider process, and every RenameTag and
+// DeleteTag, which rewrite those lists on the server. Workshop only replaces a
+// whole tag list, so two tag resources that share a target and apply in
+// parallel would otherwise each write back the list they read and drop the
+// other's tag, or put back a tag that was just renamed or deleted.
+// ponytail: one lock for all targets, so tag writes run one at a time, and it
+// does not cover other Terraform runs or the Workshop UI. Upgrade to per-target
+// locks if applies get slow, or to add/remove tag RPCs in Workshop.
+var tagWriteMu sync.Mutex
 
 func NewTagResource() resource.Resource {
 	return &TagResource{}
@@ -52,9 +63,11 @@ type TagIdentityModel struct {
 
 // TagResourceModel describes the resource data model.
 type TagResourceModel struct {
-	Name        types.String `tfsdk:"name"`
-	GroupNames  types.Set    `tfsdk:"group_names"`
-	GroupIdpIds types.Set    `tfsdk:"group_idp_ids"`
+	Name            types.String `tfsdk:"name"`
+	GroupNames      types.Set    `tfsdk:"group_names"`
+	GroupIdpIds     types.Set    `tfsdk:"group_idp_ids"`
+	DepartmentNames types.Set    `tfsdk:"department_names"`
+	CostCenterNames types.Set    `tfsdk:"cost_center_names"`
 }
 
 // groupRef identifies a directory group by one of its user-facing
@@ -74,13 +87,6 @@ func listTagsPage(ret *apipb.ListTagsResponse) ([]*apipb.TagStats, bool) {
 	return tags, pageHasMore(len(tags), ret.GetMore())
 }
 
-// resolvedGroupRef pairs a user-supplied group reference with the resolved
-// group object.
-type resolvedGroupRef struct {
-	ref groupRef
-	g   *apipb.Group
-}
-
 func (r *TagResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_workshop_tag"
 	// The tag name is the identity and RenameTag changes it in place, so the
@@ -90,13 +96,13 @@ func (r *TagResource) Metadata(ctx context.Context, req resource.MetadataRequest
 
 func (r *TagResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description:         "The nps_workshop_tag resource manages tags and their assignment to directory groups. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the nps_workshop_tag_order resource. A tag that is not in the ordering will not apply to any host. Use nps_workshop_tag_order to enable a tag and set its precedence relative to other tags.",
-		MarkdownDescription: "The `nps_workshop_tag` resource manages tags and their assignment to directory groups. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the `nps_workshop_tag_order` resource. A tag that is not in the ordering will not apply to any host. Use `nps_workshop_tag_order` to enable a tag and set its precedence relative to other tags.",
+		Description:         "The nps_workshop_tag resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the nps_workshop_tag_order resource. A tag that is not in the ordering will not apply to any host. Use nps_workshop_tag_order to enable a tag and set its precedence relative to other tags.",
+		MarkdownDescription: "The `nps_workshop_tag` resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the `nps_workshop_tag_order` resource. A tag that is not in the ordering will not apply to any host. Use `nps_workshop_tag_order` to enable a tag and set its precedence relative to other tags.",
 
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
-				Description:         "The name for this tag. Changing the name renames the tag in place: its group assignments, rules, sync settings and position in the tag ordering are all preserved.",
-				MarkdownDescription: "The name for this tag. Changing the name renames the tag in place: its group assignments, rules, sync settings and position in the tag ordering are all preserved.",
+				Description:         "The name for this tag. Changing the name renames the tag in place: its group, department and cost center assignments, rules, sync settings and position in the tag ordering are all preserved.",
+				MarkdownDescription: "The name for this tag. Changing the name renames the tag in place: its group, department and cost center assignments, rules, sync settings and position in the tag ordering are all preserved.",
 				Required:            true,
 			},
 			"group_names": schema.SetAttribute{
@@ -108,6 +114,18 @@ func (r *TagResource) Schema(ctx context.Context, req resource.SchemaRequest, re
 			"group_idp_ids": schema.SetAttribute{
 				Description:         "Identity-provider IDs of directory groups this tag should be assigned to. Resolved and merged the same way as group_names.",
 				MarkdownDescription: "Identity-provider IDs of directory groups this tag should be assigned to. Resolved and merged the same way as `group_names`.",
+				Optional:            true,
+				ElementType:         types.StringType,
+			},
+			"department_names": schema.SetAttribute{
+				Description:         "Names of departments this tag should be assigned to. Workshop derives departments from the department attribute of directory users, so a department exists only while at least one user has it. The provider merges this tag into the department's existing tags. A name that matches no department is an error.",
+				MarkdownDescription: "Names of departments this tag should be assigned to. Workshop derives departments from the department attribute of directory users, so a department exists only while at least one user has it. The provider merges this tag into the department's existing tags. A name that matches no department is an error.",
+				Optional:            true,
+				ElementType:         types.StringType,
+			},
+			"cost_center_names": schema.SetAttribute{
+				Description:         "Names of cost centers this tag should be assigned to. Workshop derives cost centers from the cost center attribute of directory users, so a cost center exists only while at least one user has it. The provider merges this tag into the cost center's existing tags. A name that matches no cost center is an error.",
+				MarkdownDescription: "Names of cost centers this tag should be assigned to. Workshop derives cost centers from the cost center attribute of directory users, so a cost center exists only while at least one user has it. The provider merges this tag into the cost center's existing tags. A name that matches no cost center is an error.",
 				Optional:            true,
 				ElementType:         types.StringType,
 			},
@@ -134,13 +152,8 @@ func (r *TagResource) Configure(ctx context.Context, req resource.ConfigureReque
 
 // modelGroupRefs collects the group references declared in the model.
 func modelGroupRefs(ctx context.Context, data TagResourceModel, diags *diag.Diagnostics) []groupRef {
-	var names, idpIDs []string
-	if !data.GroupNames.IsNull() && !data.GroupNames.IsUnknown() {
-		diags.Append(data.GroupNames.ElementsAs(ctx, &names, false)...)
-	}
-	if !data.GroupIdpIds.IsNull() && !data.GroupIdpIds.IsUnknown() {
-		diags.Append(data.GroupIdpIds.ElementsAs(ctx, &idpIDs, false)...)
-	}
+	names := setStrings(ctx, data.GroupNames, diags)
+	idpIDs := setStrings(ctx, data.GroupIdpIds, diags)
 
 	refs := make([]groupRef, 0, len(names)+len(idpIDs))
 	for _, n := range names {
@@ -153,7 +166,7 @@ func modelGroupRefs(ctx context.Context, data TagResourceModel, diags *diag.Diag
 }
 
 // resolveGroup looks up the single group matching ref. It returns
-// errGroupNotFound if no group matches, and an error if more than one does.
+// errNotFound if no group matches, and an error if more than one does.
 func (r *TagResource) resolveGroup(ctx context.Context, ref groupRef) (*apipb.Group, error) {
 	filter := fmt.Sprintf("%s = %q", ref.field, ref.value)
 	groups, err := collectPages(func(page int) ([]*apipb.Group, bool, error) {
@@ -192,7 +205,7 @@ func (r *TagResource) resolveGroup(ctx context.Context, ref groupRef) (*apipb.Gr
 
 	switch len(matches) {
 	case 0:
-		return nil, fmt.Errorf("%w: no group with %s %q", errGroupNotFound, ref.field, ref.value)
+		return nil, fmt.Errorf("%w: no group with %s %q", errNotFound, ref.field, ref.value)
 	case 1:
 		return matches[0], nil
 	default:
@@ -200,25 +213,203 @@ func (r *TagResource) resolveGroup(ctx context.Context, ref groupRef) (*apipb.Gr
 	}
 }
 
-// setGroupTag adds (present) or removes (!present) tag from the group,
-// preserving the group's other attributes. It is a no-op if the group is
-// already in the desired state.
-func (r *TagResource) setGroupTag(ctx context.Context, g *apipb.Group, tag string, present bool) error {
-	has := slices.Contains(g.GetTags(), tag)
-	if has == present {
-		return nil
+// namedTarget is a department or cost center. Workshop derives both from an
+// attribute of directory users, keys their tags by name, and lists one only
+// while at least one user has it.
+type namedTarget struct {
+	name string
+	tags []string
+}
+
+type namedKind struct {
+	noun   string
+	attr   func(*TagResourceModel) *types.Set
+	list   func(ctx context.Context, filter string, page int) ([]namedTarget, bool, error)
+	update func(ctx context.Context, name string, tags []string) error
+}
+
+func (r *TagResource) namedKinds() []namedKind {
+	return []namedKind{
+		{
+			noun: "department",
+			attr: func(m *TagResourceModel) *types.Set { return &m.DepartmentNames },
+			list: func(ctx context.Context, filter string, page int) ([]namedTarget, bool, error) {
+				ret, err := r.client.ListDepartments(ctx, apipb.ListDepartmentsRequest_builder{
+					Filter:   proto.String(filter),
+					PageSize: proto.Int32(int32(listPageSize)),
+					Page:     proto.Int32(int32(page)),
+				}.Build())
+				if err != nil {
+					return nil, false, err
+				}
+				var out []namedTarget
+				for _, d := range ret.GetDepartments() {
+					out = append(out, namedTarget{name: d.GetName(), tags: d.GetTags()})
+				}
+				return out, pageHasMore(len(out), ret.GetMore()), nil
+			},
+			update: func(ctx context.Context, name string, tags []string) error {
+				_, err := r.client.UpdateDepartmentTags(ctx, apipb.UpdateDepartmentTagsRequest_builder{
+					Name: proto.String(name),
+					Tags: tags,
+				}.Build())
+				return err
+			},
+		},
+		{
+			noun: "cost center",
+			attr: func(m *TagResourceModel) *types.Set { return &m.CostCenterNames },
+			list: func(ctx context.Context, filter string, page int) ([]namedTarget, bool, error) {
+				ret, err := r.client.ListCostCenters(ctx, apipb.ListCostCentersRequest_builder{
+					Filter:   proto.String(filter),
+					PageSize: proto.Int32(int32(listPageSize)),
+					Page:     proto.Int32(int32(page)),
+				}.Build())
+				if err != nil {
+					return nil, false, err
+				}
+				var out []namedTarget
+				for _, c := range ret.GetCostCenters() {
+					out = append(out, namedTarget{name: c.GetName(), tags: c.GetTags()})
+				}
+				return out, pageHasMore(len(out), ret.GetMore()), nil
+			},
+			update: func(ctx context.Context, name string, tags []string) error {
+				_, err := r.client.UpdateCostCenterTags(ctx, apipb.UpdateCostCenterTagsRequest_builder{
+					Name: proto.String(name),
+					Tags: tags,
+				}.Build())
+				return err
+			},
+		},
+	}
+}
+
+func setStrings(ctx context.Context, s types.Set, diags *diag.Diagnostics) []string {
+	var out []string
+	if !s.IsNull() && !s.IsUnknown() {
+		diags.Append(s.ElementsAs(ctx, &out, false)...)
+	}
+	return out
+}
+
+func (k namedKind) resolve(ctx context.Context, name string) (namedTarget, error) {
+	filter := fmt.Sprintf("name = %q", name)
+	targets, err := collectPages(func(page int) ([]namedTarget, bool, error) {
+		return k.list(ctx, filter, page)
+	}, func(t namedTarget) string {
+		return t.name
+	})
+	if err != nil {
+		return namedTarget{}, fmt.Errorf("failed to list %ss with filter %q: %w", k.noun, filter, err)
 	}
 
-	newTags := slices.Clone(g.GetTags())
+	// Match exactly, in case the server treats the filter as a substring or
+	// case-insensitive match. Names are unique within a kind.
+	for _, t := range targets {
+		if t.name == name {
+			return t, nil
+		}
+	}
+	return namedTarget{}, fmt.Errorf("%w: no directory user has %s %q", errNotFound, k.noun, name)
+}
+
+// resolveAll resolves names in order. With skipMissing, it drops names that
+// no directory user has instead of failing.
+func (k namedKind) resolveAll(ctx context.Context, names []string, skipMissing bool) ([]namedTarget, error) {
+	var out []namedTarget
+	for _, name := range names {
+		t, err := k.resolve(ctx, name)
+		if skipMissing && errors.Is(err, errNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+// namedDiff holds the names of one kind that gain or lose the tag.
+type namedDiff struct {
+	kind        namedKind
+	add, remove []string
+}
+
+// namedDiffs diffs the department and cost center names from state to plan.
+// It resolves every planned target before any write, so a missing one fails
+// the whole apply.
+func (r *TagResource) namedDiffs(ctx context.Context, plan, state TagResourceModel, diags *diag.Diagnostics) []namedDiff {
+	var diffs []namedDiff
+	for _, k := range r.namedKinds() {
+		planNames := setStrings(ctx, *k.attr(&plan), diags)
+		stateNames := setStrings(ctx, *k.attr(&state), diags)
+		if diags.HasError() {
+			return nil
+		}
+		if _, err := k.resolveAll(ctx, planNames, false); err != nil {
+			diags.AddError("Client Error", fmt.Sprintf("Failed to resolve %s: %v", k.noun, err))
+			return nil
+		}
+		removed := slices.DeleteFunc(stateNames, func(n string) bool { return slices.Contains(planNames, n) })
+		diffs = append(diffs, namedDiff{kind: k, add: planNames, remove: removed})
+	}
+	return diffs
+}
+
+// setTag adds (present) or removes (!present) tag on the named target, from
+// its current tags. Removing from a target that is gone is a no-op.
+func (k namedKind) setTag(ctx context.Context, name, tag string, present bool) error {
+	tagWriteMu.Lock()
+	defer tagWriteMu.Unlock()
+	t, err := k.resolve(ctx, name)
+	if !present && errors.Is(err, errNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	newTags, changed := withTag(t.tags, tag, present)
+	if !changed {
+		return nil
+	}
+	return k.update(ctx, t.name, newTags)
+}
+
+// withTag returns tags with tag added (present) or removed (!present), and
+// whether that changed anything.
+func withTag(tags []string, tag string, present bool) ([]string, bool) {
+	if slices.Contains(tags, tag) == present {
+		return tags, false
+	}
 	if present {
-		newTags = append(newTags, tag)
-	} else {
-		newTags = slices.DeleteFunc(newTags, func(t string) bool { return t == tag })
+		return append(slices.Clone(tags), tag), true
+	}
+	return slices.DeleteFunc(slices.Clone(tags), func(t string) bool { return t == tag }), true
+}
+
+// setGroupTag adds (present) or removes (!present) tag from the group, from
+// its current tags, preserving the group's other attributes. It is a no-op if
+// the group is already in the desired state, or is gone and !present.
+func (r *TagResource) setGroupTag(ctx context.Context, ref groupRef, tag string, present bool) error {
+	tagWriteMu.Lock()
+	defer tagWriteMu.Unlock()
+	g, err := r.resolveGroup(ctx, ref)
+	if !present && errors.Is(err, errNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	newTags, changed := withTag(g.GetTags(), tag, present)
+	if !changed {
+		return nil
 	}
 
 	// Echo the existing name and description back so UpdateGroup only mutates
 	// the tag list.
-	_, err := r.client.UpdateGroup(ctx, apipb.UpdateGroupRequest_builder{
+	_, err = r.client.UpdateGroup(ctx, apipb.UpdateGroupRequest_builder{
 		Id:          proto.String(g.GetId()),
 		Name:        proto.String(g.GetName()),
 		Description: proto.String(g.GetDescription()),
@@ -240,17 +431,18 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 		return
 	}
 
-	// Pre-resolve every group before touching the backend so typos, missing
-	// groups, and ambiguous matches surface before we create the tag and
+	// Pre-resolve every target before touching the backend so typos, missing
+	// targets, and ambiguous matches surface before we create the tag and
 	// leave orphan state behind.
-	resolved := make([]resolvedGroupRef, 0, len(refs))
 	for _, ref := range refs {
-		g, err := r.resolveGroup(ctx, ref)
-		if err != nil {
+		if _, err := r.resolveGroup(ctx, ref); err != nil {
 			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve group %s %q: %v", ref.field, ref.value, err))
 			return
 		}
-		resolved = append(resolved, resolvedGroupRef{ref, g})
+	}
+	namedDiffs := r.namedDiffs(ctx, data, TagResourceModel{}, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
 	tag := data.Name.ValueString()
@@ -264,14 +456,23 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 
 	// Track successful assignments so we can best-effort revert them if a
 	// later assignment fails.
-	var assigned []resolvedGroupRef
-	for _, rr := range resolved {
-		if err := r.setGroupTag(ctx, rr.g, tag, true); err != nil {
-			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to group %s %q: %v", rr.ref.field, rr.ref.value, err))
-			r.rollbackCreate(ctx, tag, assigned)
+	var assigned []groupRef
+	for _, ref := range refs {
+		if err := r.setGroupTag(ctx, ref, tag, true); err != nil {
+			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to group %s %q: %v", ref.field, ref.value, err))
+			r.rollbackCreate(ctx, data, assigned, resp)
 			return
 		}
-		assigned = append(assigned, rr)
+		assigned = append(assigned, ref)
+	}
+	for _, d := range namedDiffs {
+		for _, name := range d.add {
+			if err := d.kind.setTag(ctx, name, tag, true); err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to %s %q: %v", d.kind.noun, name, err))
+				r.rollbackCreate(ctx, data, assigned, resp)
+				return
+			}
+		}
 	}
 
 	resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: data.Name})...)
@@ -280,27 +481,30 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 
 // rollbackCreate makes a best-effort attempt to undo a partially-applied
 // Create: it strips the tag from each group that was successfully assigned
-// and then deletes the tag itself. Failures are logged but not surfaced,
-// since the original Create error has already been recorded and a follow-up
-// terraform apply will reconcile any residue.
-func (r *TagResource) rollbackCreate(ctx context.Context, tag string, assigned []resolvedGroupRef) {
-	for _, done := range assigned {
-		// Re-resolve so the group's current tag list is fresh; using the
-		// stale snapshot would no-op since it doesn't yet include the tag.
-		fresh, err := r.resolveGroup(ctx, done.ref)
-		if err != nil {
-			tflog.Warn(ctx, fmt.Sprintf("rollback: failed to re-resolve group %s %q: %v", done.ref.field, done.ref.value, err))
-			continue
-		}
-		if err := r.setGroupTag(ctx, fresh, tag, false); err != nil {
-			tflog.Warn(ctx, fmt.Sprintf("rollback: failed to unassign tag from group %s %q: %v", done.ref.field, done.ref.value, err))
+// and then deletes the tag itself, which also removes it from every
+// department and cost center. Failures are logged, since the original Create
+// error has already been recorded. If the tag survives, it saves state, so
+// Terraform marks the resource tainted and the next apply deletes and
+// recreates it instead of failing on the existing tag.
+func (r *TagResource) rollbackCreate(ctx context.Context, data TagResourceModel, assigned []groupRef, resp *resource.CreateResponse) {
+	tag := data.Name.ValueString()
+	for _, ref := range assigned {
+		if err := r.setGroupTag(ctx, ref, tag, false); err != nil {
+			tflog.Warn(ctx, fmt.Sprintf("rollback: failed to unassign tag from group %s %q: %v", ref.field, ref.value, err))
 		}
 	}
-	if _, err := r.client.DeleteTag(ctx, apipb.DeleteTagRequest_builder{
-		Tag: proto.String(tag),
-	}.Build()); err != nil {
+	if err := r.deleteTag(ctx, tag); err != nil {
 		tflog.Warn(ctx, fmt.Sprintf("rollback: failed to delete tag %q: %v", tag, err))
+		resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: data.Name})...)
+		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	}
+}
+
+func (r *TagResource) deleteTag(ctx context.Context, tag string) error {
+	tagWriteMu.Lock()
+	defer tagWriteMu.Unlock()
+	_, err := r.client.DeleteTag(ctx, apipb.DeleteTagRequest_builder{Tag: proto.String(tag)}.Build())
+	return err
 }
 
 func (r *TagResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -337,7 +541,7 @@ func (r *TagResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 	var names, idpIDs []string
 	for _, ref := range refs {
 		g, err := r.resolveGroup(ctx, ref)
-		if errors.Is(err, errGroupNotFound) {
+		if errors.Is(err, errNotFound) {
 			continue
 		}
 		if err != nil {
@@ -353,6 +557,21 @@ func (r *TagResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 		case "idp_id":
 			idpIDs = append(idpIDs, ref.value)
 		}
+	}
+
+	for _, k := range r.namedKinds() {
+		targets, err := k.resolveAll(ctx, setStrings(ctx, *k.attr(&data), &resp.Diagnostics), true)
+		if err != nil {
+			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve %s: %v", k.noun, err))
+			return
+		}
+		var kept []string
+		for _, t := range targets {
+			if slices.Contains(t.tags, tag) {
+				kept = append(kept, t.name)
+			}
+		}
+		*k.attr(&data) = stringSetOrNull(ctx, kept, &resp.Diagnostics)
 	}
 
 	data.GroupNames = stringSetOrNull(ctx, names, &resp.Diagnostics)
@@ -376,6 +595,12 @@ func stringSetOrNull(ctx context.Context, values []string, diags *diag.Diagnosti
 	return set
 }
 
+// unionSets returns the strings in a or b, or a null set if there are none.
+func unionSets(ctx context.Context, a, b types.Set, diags *diag.Diagnostics) types.Set {
+	all := append(setStrings(ctx, a, diags), setStrings(ctx, b, diags)...)
+	return stringSetOrNull(ctx, slices.Compact(slices.Sorted(slices.Values(all))), diags)
+}
+
 func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, state TagResourceModel
 
@@ -391,45 +616,17 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 		return
 	}
 
-	// Rename first, so the group reconciliation below operates on the new name.
-	// RenameTag preserves every assignment, rule and setting attached to the
-	// tag; replacing the resource instead would discard all of them.
-	if !plan.Name.Equal(state.Name) {
-		if _, err := r.client.RenameTag(ctx, apipb.RenameTagRequest_builder{
-			Tag:    proto.String(state.Name.ValueString()),
-			NewTag: proto.String(plan.Name.ValueString()),
-		}.Build()); err != nil {
-			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to rename tag %q to %q: %v", state.Name.ValueString(), plan.Name.ValueString(), err))
-			return
-		}
-		tflog.Info(ctx, fmt.Sprintf("Renamed tag %q to %q", state.Name.ValueString(), plan.Name.ValueString()))
-
-		// Commit the new name straight away, keeping the group assignments from
-		// prior state. The rename has already happened and there is no undo, so
-		// if the group reconciliation below fails we must still leave state
-		// pointing at the name the tag now has: otherwise the next refresh looks
-		// up the old name, finds nothing, drops the resource from state, and
-		// leaves the renamed tag orphaned. Read reconciles the group lists
-		// against the server, so a stale list here is recovered on the next plan.
-		state.Name = plan.Name
-		resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: plan.Name})...)
-		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-	}
-
 	// Key the diff by the resolved group ID so two refs that alias the same
 	// group (e.g. one by name, one by idp_id) collapse to a single target and
 	// don't produce spurious remove-then-add operations or, worse, strip the
 	// tag when only the alias form changed. Skip groups that no longer exist
 	// in state: they can't be unassigned anyway and TF will reconcile next run.
-	resolveSet := func(refs []groupRef, skipMissing bool) (map[string]resolvedGroupRef, bool) {
-		out := make(map[string]resolvedGroupRef, len(refs))
+	resolveSet := func(refs []groupRef, skipMissing bool) (map[string]groupRef, bool) {
+		out := make(map[string]groupRef, len(refs))
 		for _, ref := range refs {
 			g, err := r.resolveGroup(ctx, ref)
 			if err != nil {
-				if skipMissing && errors.Is(err, errGroupNotFound) {
+				if skipMissing && errors.Is(err, errNotFound) {
 					continue
 				}
 				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve group %s %q: %v", ref.field, ref.value, err))
@@ -437,7 +634,7 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 			}
 			// First ref wins; arbitrary but stable per Update call.
 			if _, ok := out[g.GetId()]; !ok {
-				out[g.GetId()] = resolvedGroupRef{ref, g}
+				out[g.GetId()] = ref
 			}
 		}
 		return out, true
@@ -452,30 +649,73 @@ func (r *TagResource) Update(ctx context.Context, req resource.UpdateRequest, re
 		return
 	}
 
-	tag := plan.Name.ValueString()
-
-	// Remove the tag from groups no longer in the plan.
-	for id, rr := range stateSet {
-		if _, ok := planSet[id]; !ok {
-			if err := r.setGroupTag(ctx, rr.g, tag, false); err != nil {
-				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to remove tag from group %s %q: %v", rr.ref.field, rr.ref.value, err))
-			}
-		}
-	}
-	// Add the tag to groups newly in the plan.
-	for id, rr := range planSet {
-		if _, ok := stateSet[id]; !ok {
-			if err := r.setGroupTag(ctx, rr.g, tag, true); err != nil {
-				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to group %s %q: %v", rr.ref.field, rr.ref.value, err))
-			}
-		}
-	}
+	namedDiffs := r.namedDiffs(ctx, plan, state, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
+	// Rename only after every planned target resolves, since a rename has no
+	// undo. RenameTag preserves every assignment, rule and setting attached to
+	// the tag; replacing the resource instead would discard all of them.
+	if !plan.Name.Equal(state.Name) {
+		tagWriteMu.Lock()
+		_, err := r.client.RenameTag(ctx, apipb.RenameTagRequest_builder{
+			Tag:    proto.String(state.Name.ValueString()),
+			NewTag: proto.String(plan.Name.ValueString()),
+		}.Build())
+		tagWriteMu.Unlock()
+		if err != nil {
+			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to rename tag %q to %q: %v", state.Name.ValueString(), plan.Name.ValueString(), err))
+			return
+		}
+		tflog.Info(ctx, fmt.Sprintf("Renamed tag %q to %q", state.Name.ValueString(), plan.Name.ValueString()))
+	}
+
+	tag := plan.Name.ValueString()
+
+	// Remove the tag from groups no longer in the plan.
+	for id, ref := range stateSet {
+		if _, ok := planSet[id]; !ok {
+			if err := r.setGroupTag(ctx, ref, tag, false); err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to remove tag from group %s %q: %v", ref.field, ref.value, err))
+			}
+		}
+	}
+	// Add the tag to groups newly in the plan.
+	for id, ref := range planSet {
+		if _, ok := stateSet[id]; !ok {
+			if err := r.setGroupTag(ctx, ref, tag, true); err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to group %s %q: %v", ref.field, ref.value, err))
+			}
+		}
+	}
+	for _, d := range namedDiffs {
+		for _, name := range d.remove {
+			if err := d.kind.setTag(ctx, name, tag, false); err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to remove tag from %s %q: %v", d.kind.noun, name, err))
+			}
+		}
+		// setTag is a no-op for a target that already has the tag.
+		for _, name := range d.add {
+			if err := d.kind.setTag(ctx, name, tag, true); err != nil {
+				resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to assign tag to %s %q: %v", d.kind.noun, name, err))
+			}
+		}
+	}
+	final := plan
+	if resp.Diagnostics.HasError() {
+		// Some writes may have landed. Keep every name from plan and prior state,
+		// so the next Read checks each target and keeps only those with the tag.
+		// Recording only the prior state would leave a target that just gained
+		// the tag unmanaged.
+		final.GroupNames = unionSets(ctx, plan.GroupNames, state.GroupNames, &resp.Diagnostics)
+		final.GroupIdpIds = unionSets(ctx, plan.GroupIdpIds, state.GroupIdpIds, &resp.Diagnostics)
+		for _, k := range r.namedKinds() {
+			*k.attr(&final) = unionSets(ctx, *k.attr(&plan), *k.attr(&state), &resp.Diagnostics)
+		}
+	}
 	resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: plan.Name})...)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
 
 func (r *TagResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -495,25 +735,14 @@ func (r *TagResource) Delete(ctx context.Context, req resource.DeleteRequest, re
 
 	tag := data.Name.ValueString()
 	for _, ref := range refs {
-		g, err := r.resolveGroup(ctx, ref)
-		if errors.Is(err, errGroupNotFound) {
-			// Group is already gone; nothing to unassign.
-			continue
-		}
-		if err != nil {
-			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve group %s %q: %v", ref.field, ref.value, err))
-			return
-		}
-		if err := r.setGroupTag(ctx, g, tag, false); err != nil {
+		if err := r.setGroupTag(ctx, ref, tag, false); err != nil {
 			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to remove tag from group %s %q: %v", ref.field, ref.value, err))
 			return
 		}
 	}
 
-	_, err := r.client.DeleteTag(ctx, apipb.DeleteTagRequest_builder{
-		Tag: proto.String(tag),
-	}.Build())
-	if err != nil && !isDeleteNoOp(err) {
+	// DeleteTag also removes the tag from every department and cost center.
+	if err := r.deleteTag(ctx, tag); err != nil && !isDeleteNoOp(err) {
 		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to delete tag: %v", err))
 		return
 	}
@@ -573,9 +802,11 @@ func (r *TagResource) List(ctx context.Context, req list.ListRequest, stream *li
 
 			if req.IncludeResource {
 				result.Diagnostics.Append(result.Resource.Set(ctx, TagResourceModel{
-					Name:        types.StringValue(tagName),
-					GroupNames:  types.SetNull(types.StringType),
-					GroupIdpIds: types.SetNull(types.StringType),
+					Name:            types.StringValue(tagName),
+					GroupNames:      types.SetNull(types.StringType),
+					GroupIdpIds:     types.SetNull(types.StringType),
+					DepartmentNames: types.SetNull(types.StringType),
+					CostCenterNames: types.SetNull(types.StringType),
 				})...)
 			}
 

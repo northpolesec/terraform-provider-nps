@@ -3,12 +3,12 @@
 page_title: "nps_workshop_tag Resource - nps"
 subcategory: ""
 description: |-
-  The nps_workshop_tag resource manages tags and their assignment to directory groups. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the nps_workshop_tag_order resource. A tag that is not in the ordering will not apply to any host. Use nps_workshop_tag_order to enable a tag and set its precedence relative to other tags.
+  The nps_workshop_tag resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the nps_workshop_tag_order resource. A tag that is not in the ordering will not apply to any host. Use nps_workshop_tag_order to enable a tag and set its precedence relative to other tags.
 ---
 
 # nps_workshop_tag (Resource)
 
-The `nps_workshop_tag` resource manages tags and their assignment to directory groups. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the `nps_workshop_tag_order` resource. A tag that is not in the ordering will not apply to any host. Use `nps_workshop_tag_order` to enable a tag and set its precedence relative to other tags.
+The `nps_workshop_tag` resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the `nps_workshop_tag_order` resource. A tag that is not in the ordering will not apply to any host. Use `nps_workshop_tag_order` to enable a tag and set its precedence relative to other tags.
 
 ## Example Usage
 
@@ -20,6 +20,11 @@ resource "nps_workshop_tag" "dev" {
   # The provider merges this tag into each group's existing tags.
   group_names   = ["dev", "founders"]
   group_idp_ids = ["01gf8i8338jz53a"]
+
+  # Assign the tag to departments and cost centers by name. The provider merges
+  # this tag into each one's existing tags.
+  department_names  = ["Engineering"]
+  cost_center_names = ["CC-1000"]
 }
 ```
 
@@ -28,9 +33,11 @@ resource "nps_workshop_tag" "dev" {
 
 ### Required
 
-- `name` (String) The name for this tag. Changing the name renames the tag in place: its group assignments, rules, sync settings and position in the tag ordering are all preserved.
+- `name` (String) The name for this tag. Changing the name renames the tag in place: its group, department and cost center assignments, rules, sync settings and position in the tag ordering are all preserved.
 
 ### Optional
 
+- `cost_center_names` (Set of String) Names of cost centers this tag should be assigned to. Workshop derives cost centers from the cost center attribute of directory users, so a cost center exists only while at least one user has it. The provider merges this tag into the cost center's existing tags. A name that matches no cost center is an error.
+- `department_names` (Set of String) Names of departments this tag should be assigned to. Workshop derives departments from the department attribute of directory users, so a department exists only while at least one user has it. The provider merges this tag into the department's existing tags. A name that matches no department is an error.
 - `group_idp_ids` (Set of String) Identity-provider IDs of directory groups this tag should be assigned to. Resolved and merged the same way as `group_names`.
 - `group_names` (Set of String) Names of directory groups this tag should be assigned to. Workshop manages group tags by internal ID; the provider resolves each name via `ListGroups` and merges this tag into the group's existing tags. A name that matches zero or more than one group is an error.
