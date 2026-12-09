@@ -1,0 +1,6 @@
+{
+	extends: [
+		"local>northpolesec/renovate-config:default.json5",
+		"local>northpolesec/renovate-config:dashboard-only.json5",
+	],
+}
