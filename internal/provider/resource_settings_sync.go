@@ -2,10 +2,10 @@
 package provider
 
 import (
+	svcpb "buf.build/gen/go/northpolesec/workshop-api/grpc/go/workshop/v1/workshopv1grpc"
+	apipb "buf.build/gen/go/northpolesec/workshop-api/protocolbuffers/go/workshop/v1"
 	"context"
 	"fmt"
-	"math"
-
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -22,9 +22,8 @@ import (
 	"github.com/northpolesec/terraform-provider-nps/internal/utils"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-
-	svcpb "buf.build/gen/go/northpolesec/workshop-api/grpc/go/workshop/v1/workshopv1grpc"
-	apipb "buf.build/gen/go/northpolesec/workshop-api/protocolbuffers/go/workshop/v1"
+	"math"
+	"regexp"
 )
 
 var _ resource.Resource = &SyncSettingsResource{}
@@ -49,28 +48,45 @@ type SyncSettingsIdentityModel struct {
 type SyncSettingsResourceModel struct {
 	Tag types.String `tfsdk:"tag"`
 
-	ClientMode                 types.String `tfsdk:"client_mode"`
-	BatchSize                  types.Int64  `tfsdk:"batch_size"`
-	EnableTransitiveRules      types.Bool   `tfsdk:"enable_transitive_rules"`
-	EnableAllEventUpload       types.Bool   `tfsdk:"enable_all_event_upload"`
-	AutoBundleInventory        types.Bool   `tfsdk:"auto_bundle_inventory"`
-	StorePlatformBinaryEvents  types.Bool   `tfsdk:"store_platform_binary_events"`
-	TelemetryEnabled           types.Bool   `tfsdk:"telemetry_enabled"`
-	NetworkExtensionEnabled    types.Bool   `tfsdk:"network_extension_enabled"`
-	NetworkFlowDefaultAction   types.String `tfsdk:"network_flow_default_action"`
-	AllowedPathRegex           types.String `tfsdk:"allowed_path_regex"`
-	BlockedPathRegex           types.String `tfsdk:"blocked_path_regex"`
-	FullSyncInterval           types.Int64  `tfsdk:"full_sync_interval"`
-	PushSyncInterval           types.Int64  `tfsdk:"push_sync_interval"`
-	TelemetryFilterExpressions types.List   `tfsdk:"telemetry_filter_expressions"`
-	ProcessOverrides           types.List   `tfsdk:"process_overrides"`
+	ClientMode                        types.String `tfsdk:"client_mode"`
+	BatchSize                         types.Int64  `tfsdk:"batch_size"`
+	EnableTransitiveRules             types.Bool   `tfsdk:"enable_transitive_rules"`
+	EnableAllEventUpload              types.Bool   `tfsdk:"enable_all_event_upload"`
+	AutoBundleInventory               types.Bool   `tfsdk:"auto_bundle_inventory"`
+	StorePlatformBinaryEvents         types.Bool   `tfsdk:"store_platform_binary_events"`
+	TelemetryEnabled                  types.Bool   `tfsdk:"telemetry_enabled"`
+	NetworkExtensionEnabled           types.Bool   `tfsdk:"network_extension_enabled"`
+	NetworkFlowDefaultAction          types.String `tfsdk:"network_flow_default_action"`
+	AllowedPathRegex                  types.String `tfsdk:"allowed_path_regex"`
+	BlockedPathRegex                  types.String `tfsdk:"blocked_path_regex"`
+	FullSyncInterval                  types.Int64  `tfsdk:"full_sync_interval"`
+	PushSyncInterval                  types.Int64  `tfsdk:"push_sync_interval"`
+	TelemetryFilterExpressions        types.List   `tfsdk:"telemetry_filter_expressions"`
+	ProcessOverrides                  types.List   `tfsdk:"process_overrides"`
+	LinuxProcessOverrides             types.List   `tfsdk:"linux_process_overrides"`
+	ExecutableIntegrityPolicy         types.String `tfsdk:"executable_integrity_policy"`
+	DisableExecutableIntegrityRecheck types.Bool   `tfsdk:"disable_executable_integrity_recheck"`
 
-	CelFallbackRule               []SyncSettingsCelFallbackRuleModel     `tfsdk:"cel_fallback_rule"`
-	OnDemandMonitorMode           *SyncSettingsOnDemandMonitorModeModel  `tfsdk:"on_demand_monitor_mode"`
-	OnDemandAdminMode             *SyncSettingsOnDemandAdminModeModel    `tfsdk:"on_demand_admin_mode"`
-	NetworkMount                  *SyncSettingsNetworkMountModel         `tfsdk:"network_mount"`
-	RemovableMediaPolicy          *SyncSettingsRemovableMediaPolicyModel `tfsdk:"removable_media_policy"`
-	EncryptedRemovableMediaPolicy *SyncSettingsRemovableMediaPolicyModel `tfsdk:"encrypted_removable_media_policy"`
+	BlockDialog                   *SyncSettingsBlockDialogModel            `tfsdk:"block_dialog"`
+	RemovableMediaMessages        *SyncSettingsRemovableMediaMessagesModel `tfsdk:"removable_media_messages"`
+	CelFallbackRule               []SyncSettingsCelFallbackRuleModel       `tfsdk:"cel_fallback_rule"`
+	OnDemandMonitorMode           *SyncSettingsOnDemandMonitorModeModel    `tfsdk:"on_demand_monitor_mode"`
+	OnDemandAdminMode             *SyncSettingsOnDemandAdminModeModel      `tfsdk:"on_demand_admin_mode"`
+	NetworkMount                  *SyncSettingsNetworkMountModel           `tfsdk:"network_mount"`
+	RemovableMediaPolicy          *SyncSettingsRemovableMediaPolicyModel   `tfsdk:"removable_media_policy"`
+	EncryptedRemovableMediaPolicy *SyncSettingsRemovableMediaPolicyModel   `tfsdk:"encrypted_removable_media_policy"`
+}
+
+type SyncSettingsBlockDialogModel struct {
+	BannedMessage   types.String `tfsdk:"banned_message"`
+	UnknownMessage  types.String `tfsdk:"unknown_message"`
+	EventDetailURL  types.String `tfsdk:"event_detail_url"`
+	EventDetailText types.String `tfsdk:"event_detail_text"`
+}
+
+type SyncSettingsRemovableMediaMessagesModel struct {
+	BannedMessage  types.String `tfsdk:"banned_message"`
+	RemountMessage types.String `tfsdk:"remount_message"`
 }
 
 type SyncSettingsCelFallbackRuleModel struct {
@@ -124,7 +140,13 @@ var (
 // networkFlowDefaultActionPrefix is stripped from NetworkFlowDefaultAction
 // values in HCL: users write DENY, the proto says
 // NETWORK_FLOW_DEFAULT_ACTION_DENY. Both spellings are accepted.
-const networkFlowDefaultActionPrefix = "NETWORK_FLOW_DEFAULT_ACTION_"
+const (
+	networkFlowDefaultActionPrefix  = "NETWORK_FLOW_DEFAULT_ACTION_"
+	executableIntegrityPolicyPrefix = "EXECUTABLE_INTEGRITY_POLICY_"
+	syncProcessBinaryPathMaxLen     = 1024
+)
+
+var blockDialogNotBlank = regexp.MustCompile(`^$|\S`)
 
 // eventDetailButtonLabelMaxLen mirrors the max_len the API enforces on every
 // event_detail_button_label (Rule, PackageRule and SyncSettings.CELFallbackRule).
@@ -255,75 +277,59 @@ func (r *SyncSettingsResource) Schema(ctx context.Context, req resource.SchemaRe
 				Optional:            true,
 				ElementType:         types.StringType,
 			},
-			"process_overrides": schema.ListNestedAttribute{
-				Description:         "Processes composed into path-centric file access rules at rule download time. Resolved per host wholesale: the highest-priority tag that sets this attribute wins outright, and lists are never merged across tags. Unset leaves the field unspecified (lower-precedence tag applies); an empty list explicitly declares no overrides. Each entry must be unique on (type, value), and action must be concrete here since there is no rule to inherit from.",
-				MarkdownDescription: "Processes composed into path-centric file access rules at rule download time. Resolved per host wholesale: the highest-priority tag that sets this attribute wins outright, and lists are never merged across tags.\n\nUnset leaves the field unspecified (lower-precedence tag applies); an empty list explicitly declares no overrides. Each entry must be unique on `(type, value)`, and `action` must be concrete here since there is no rule to inherit from.",
-				Optional:            true,
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"type": schema.StringAttribute{
-							Description:         "Which kind of process matcher this entry applies to. The possible values are: BINARY_PATH, CD_HASH, SIGNING_ID, CERTIFICATE_SHA256, and TEAM_ID. The FILE_ACCESS_PROCESS_TYPE_-prefixed spellings are accepted aliases.",
-							MarkdownDescription: "Which kind of process matcher this entry applies to. The possible values are: `BINARY_PATH`, `CD_HASH`, `SIGNING_ID`, `CERTIFICATE_SHA256`, and `TEAM_ID`. The `FILE_ACCESS_PROCESS_TYPE_`-prefixed spellings are accepted aliases.",
-							Required:            true,
-							Validators: []validator.String{
-								stringvalidator.OneOf(utils.ProtoEnumAcceptedValues(apipb.FileAccessProcessType(0).Descriptor(), fileAccessProcessTypePrefix)...),
-							},
-							PlanModifiers: []planmodifier.String{
-								enumForm(fileAccessProcessTypePrefix),
-							},
-						},
-						"value": schema.StringAttribute{
-							Description:         "The process matcher value.",
-							MarkdownDescription: "The process matcher value.",
-							Required:            true,
-						},
-						"action": schema.StringAttribute{
-							Description:         "The action composed rules take for the process. The possible values are: ALLOW, AUDIT, and DENY. Required here: composition order is derived from the action, and there is no rule outcome to inherit. DENY does not by itself stop the process reading the files: an unset allow_read_access inherits the composed rule's value, so set allow_read_access to false as well to deny reads. The FILE_ACCESS_PROCESS_ACTION_-prefixed spellings are accepted aliases.",
-							MarkdownDescription: "The action composed rules take for the process. The possible values are: `ALLOW`, `AUDIT`, and `DENY`. Required here: composition order is derived from the action, and there is no rule outcome to inherit.\n\n`DENY` does not by itself stop the process reading the files: an unset `allow_read_access` inherits the composed rule's value, so set `allow_read_access` to `false` as well to deny reads.\n\nThe `FILE_ACCESS_PROCESS_ACTION_`-prefixed spellings are accepted aliases.",
-							Required:            true,
-							Validators: []validator.String{
-								stringvalidator.OneOf(utils.ProtoEnumAcceptedValues(apipb.FileAccessProcessAction(0).Descriptor(), fileAccessProcessActionPrefix)...),
-							},
-							PlanModifiers: []planmodifier.String{
-								enumForm(fileAccessProcessActionPrefix),
-							},
-						},
-						"allow_read_access": schema.BoolAttribute{
-							Description:         "Overrides the composed rule's allow_read_access for this process. Unset inherits it.",
-							MarkdownDescription: "Overrides the composed rule's `allow_read_access` for this process. Unset inherits it.",
-							Optional:            true,
-						},
-						"enable_silent_mode": schema.BoolAttribute{
-							Description:         "Overrides the composed rule's enable_silent_mode for this process. Unset inherits it.",
-							MarkdownDescription: "Overrides the composed rule's `enable_silent_mode` for this process. Unset inherits it.",
-							Optional:            true,
-						},
-						"enable_silent_tty_mode": schema.BoolAttribute{
-							Description:         "Overrides the composed rule's enable_silent_tty_mode for this process. Unset inherits it.",
-							MarkdownDescription: "Overrides the composed rule's `enable_silent_tty_mode` for this process. Unset inherits it.",
-							Optional:            true,
-						},
-						"block_message": schema.StringAttribute{
-							Description:         "Overrides the composed rule's block_message for this process. Unset inherits it.",
-							MarkdownDescription: "Overrides the composed rule's `block_message` for this process. Unset inherits it.",
-							Optional:            true,
-						},
-						"event_detail_url": schema.StringAttribute{
-							Description:         "Overrides the composed rule's event_detail_url for this process. Unset inherits it.",
-							MarkdownDescription: "Overrides the composed rule's `event_detail_url` for this process. Unset inherits it.",
-							Optional:            true,
-						},
-						"event_detail_text": schema.StringAttribute{
-							Description:         "Overrides the composed rule's event_detail_text for this process. Unset inherits it.",
-							MarkdownDescription: "Overrides the composed rule's `event_detail_text` for this process. Unset inherits it.",
-							Optional:            true,
-						},
-					},
-				},
+			"executable_integrity_policy": schema.StringAttribute{
+				Description:   "Executable integrity policy for Santa sync v2. One of: ENFORCE, REPORT, IGNORE. The EXECUTABLE_INTEGRITY_POLICY_-prefixed aliases are accepted. Omit to leave unmanaged.",
+				Optional:      true,
+				Validators:    []validator.String{stringvalidator.OneOf(utils.ProtoEnumAcceptedValues(apipb.ExecutableIntegrityPolicy(0).Descriptor(), executableIntegrityPolicyPrefix)...)},
+				PlanModifiers: []planmodifier.String{enumForm(executableIntegrityPolicyPrefix)},
 			},
+			"disable_executable_integrity_recheck": schema.BoolAttribute{
+				Description: "Skip the content recheck before Santa reuses a cached allow for executables whose signatures the kernel does not enforce. Omit to leave unmanaged.",
+				Optional:    true,
+			},
+			"process_overrides":       syncProcessOverridesSchema(false),
+			"linux_process_overrides": syncProcessOverridesSchema(true),
 		},
 
 		Blocks: map[string]schema.Block{
+			"block_dialog": schema.SingleNestedBlock{
+				Description: "Default block dialog text. Rule-specific values take precedence. Unset or empty values use the host configuration profile, then Santa defaults. The highest-priority tag supplies all four values. An empty string clears its stored value. If all values are empty, the setting is unmanaged. Set at least one attribute or omit the block.",
+				Attributes: map[string]schema.Attribute{
+					"banned_message": schema.StringAttribute{
+						Description: "Message for a rule-blocked binary when the rule has no custom_msg. Supports basic HTML.",
+						Optional:    true,
+						Validators:  []validator.String{stringvalidator.RegexMatches(blockDialogNotBlank, "must be empty or contain a non-whitespace character")},
+					},
+					"unknown_message": schema.StringAttribute{
+						Description: "Message when Lockdown blocks a binary that no rule covers. Supports basic HTML.",
+						Optional:    true,
+						Validators:  []validator.String{stringvalidator.RegexMatches(blockDialogNotBlank, "must be empty or contain a non-whitespace character")},
+					},
+					"event_detail_url": schema.StringAttribute{
+						Description: "URL opened by the Open button when the rule has no custom_url. Supports Santa URL placeholders.",
+						Optional:    true,
+						Validators:  []validator.String{stringvalidator.RegexMatches(blockDialogNotBlank, "must be empty or contain a non-whitespace character")},
+					},
+					"event_detail_text": schema.StringAttribute{
+						Description: "Open button label when the rule has no event_detail_button_label. At most 48 characters.",
+						Optional:    true,
+						Validators:  []validator.String{stringvalidator.RegexMatches(blockDialogNotBlank, "must be empty or contain a non-whitespace character"), stringvalidator.UTF8LengthAtMost(eventDetailButtonLabelMaxLen)},
+					},
+				},
+			},
+			"removable_media_messages": schema.SingleNestedBlock{
+				Description: "Dialog messages for removable media policies. Unset or empty values use the host configuration profile, then Santa defaults. The highest-priority tag supplies both messages. An empty string clears its stored value. If all values are empty, the setting is unmanaged. Set at least one attribute or omit the block.",
+				Attributes: map[string]schema.Attribute{
+					"banned_message": schema.StringAttribute{
+						Description: "Message when Santa blocks a removable media mount.",
+						Optional:    true,
+					},
+					"remount_message": schema.StringAttribute{
+						Description: "Message when Santa remounts removable media with restricted flags.",
+						Optional:    true,
+					},
+				},
+			},
 			"cel_fallback_rule": schema.ListNestedBlock{
 				Description:         "CEL fallback rules evaluated when no static rule matches. The block may be repeated; the order is preserved.",
 				MarkdownDescription: "CEL fallback rules evaluated when no static rule matches. The block may be repeated; the order is preserved.",
@@ -453,6 +459,90 @@ func (r *SyncSettingsResource) Schema(ctx context.Context, req resource.SchemaRe
 	}
 }
 
+func syncProcessOverridesSchema(linux bool) schema.ListNestedAttribute {
+	a := schema.ListNestedAttribute{
+		Description:         "Processes composed into path-centric file access rules at rule download time. Resolved per host wholesale: the highest-priority tag that sets this attribute wins outright, and lists are never merged across tags. Unset leaves the field unspecified (lower-precedence tag applies); an empty list explicitly declares no overrides. Each entry must be unique on (type, value), and action must be concrete here since there is no rule to inherit from.",
+		MarkdownDescription: "Processes composed into path-centric file access rules at rule download time. Resolved per host wholesale: the highest-priority tag that sets this attribute wins outright, and lists are never merged across tags.\n\nUnset leaves the field unspecified (lower-precedence tag applies); an empty list explicitly declares no overrides. Each entry must be unique on `(type, value)`, and `action` must be concrete here since there is no rule to inherit from.",
+		Optional:            true,
+		NestedObject: schema.NestedAttributeObject{
+			Attributes: map[string]schema.Attribute{
+				"type": schema.StringAttribute{
+					Description:         "Which kind of process matcher this entry applies to. The possible values are: BINARY_PATH, CD_HASH, SIGNING_ID, CERTIFICATE_SHA256, and TEAM_ID. The FILE_ACCESS_PROCESS_TYPE_-prefixed spellings are accepted aliases.",
+					MarkdownDescription: "Which kind of process matcher this entry applies to. The possible values are: `BINARY_PATH`, `CD_HASH`, `SIGNING_ID`, `CERTIFICATE_SHA256`, and `TEAM_ID`. The `FILE_ACCESS_PROCESS_TYPE_`-prefixed spellings are accepted aliases.",
+					Required:            true,
+					Validators: []validator.String{
+						stringvalidator.OneOf(utils.ProtoEnumAcceptedValues(apipb.FileAccessProcessType(0).Descriptor(), fileAccessProcessTypePrefix)...),
+					},
+					PlanModifiers: []planmodifier.String{
+						enumForm(fileAccessProcessTypePrefix),
+					},
+				},
+				"value": schema.StringAttribute{
+					Description:         "The process matcher value.",
+					MarkdownDescription: "The process matcher value.",
+					Required:            true,
+				},
+				"action": schema.StringAttribute{
+					Description:         "The action composed rules take for the process. The possible values are: ALLOW, AUDIT, and DENY. Required here: composition order is derived from the action, and there is no rule outcome to inherit. DENY does not by itself stop the process reading the files: an unset allow_read_access inherits the composed rule's value, so set allow_read_access to false as well to deny reads. The FILE_ACCESS_PROCESS_ACTION_-prefixed spellings are accepted aliases.",
+					MarkdownDescription: "The action composed rules take for the process. The possible values are: `ALLOW`, `AUDIT`, and `DENY`. Required here: composition order is derived from the action, and there is no rule outcome to inherit.\n\n`DENY` does not by itself stop the process reading the files: an unset `allow_read_access` inherits the composed rule's value, so set `allow_read_access` to `false` as well to deny reads.\n\nThe `FILE_ACCESS_PROCESS_ACTION_`-prefixed spellings are accepted aliases.",
+					Required:            true,
+					Validators: []validator.String{
+						stringvalidator.OneOf(utils.ProtoEnumAcceptedValues(apipb.FileAccessProcessAction(0).Descriptor(), fileAccessProcessActionPrefix)...),
+					},
+					PlanModifiers: []planmodifier.String{
+						enumForm(fileAccessProcessActionPrefix),
+					},
+				},
+				"allow_read_access": schema.BoolAttribute{
+					Description:         "Overrides the composed rule's allow_read_access for this process. Unset inherits it.",
+					MarkdownDescription: "Overrides the composed rule's `allow_read_access` for this process. Unset inherits it.",
+					Optional:            true,
+				},
+				"enable_silent_mode": schema.BoolAttribute{
+					Description:         "Overrides the composed rule's enable_silent_mode for this process. Unset inherits it.",
+					MarkdownDescription: "Overrides the composed rule's `enable_silent_mode` for this process. Unset inherits it.",
+					Optional:            true,
+				},
+				"enable_silent_tty_mode": schema.BoolAttribute{
+					Description:         "Overrides the composed rule's enable_silent_tty_mode for this process. Unset inherits it.",
+					MarkdownDescription: "Overrides the composed rule's `enable_silent_tty_mode` for this process. Unset inherits it.",
+					Optional:            true,
+				},
+				"block_message": schema.StringAttribute{
+					Description:         "Overrides the composed rule's block_message for this process. Unset inherits it.",
+					MarkdownDescription: "Overrides the composed rule's `block_message` for this process. Unset inherits it.",
+					Optional:            true,
+				},
+				"event_detail_url": schema.StringAttribute{
+					Description:         "Overrides the composed rule's event_detail_url for this process. Unset inherits it.",
+					MarkdownDescription: "Overrides the composed rule's `event_detail_url` for this process. Unset inherits it.",
+					Optional:            true,
+				},
+				"event_detail_text": schema.StringAttribute{
+					Description:         "Overrides the composed rule's event_detail_text for this process. Unset inherits it.",
+					MarkdownDescription: "Overrides the composed rule's `event_detail_text` for this process. Unset inherits it.",
+					Optional:            true,
+				},
+			},
+		},
+	}
+	if linux {
+		a.Description = "Processes composed into Linux file access rules. Only BINARY_PATH matchers are permitted. The highest-priority tag supplies the whole list. Omit to inherit; an empty list declares no overrides."
+		a.MarkdownDescription = a.Description
+		matcher := a.NestedObject.Attributes["type"].(schema.StringAttribute)
+		matcher.Description = "Process matcher type. Must be BINARY_PATH or FILE_ACCESS_PROCESS_TYPE_BINARY_PATH."
+		matcher.MarkdownDescription = matcher.Description
+		matcher.Validators = []validator.String{stringvalidator.OneOf("BINARY_PATH", "FILE_ACCESS_PROCESS_TYPE_BINARY_PATH")}
+		a.NestedObject.Attributes["type"] = matcher
+		value := a.NestedObject.Attributes["value"].(schema.StringAttribute)
+		value.Description = "Process binary path, from 1 to 1024 bytes."
+		value.MarkdownDescription = value.Description
+		value.Validators = []validator.String{stringvalidator.LengthBetween(1, syncProcessBinaryPathMaxLen)}
+		a.NestedObject.Attributes["value"] = value
+	}
+	return a
+}
+
 func removableMediaPolicyBlockSchema(desc string) schema.SingleNestedBlock {
 	return schema.SingleNestedBlock{
 		Description:         desc,
@@ -481,52 +571,68 @@ func removableMediaPolicyBlockSchema(desc string) schema.SingleNestedBlock {
 
 func (r *SyncSettingsResource) ConfigValidators(ctx context.Context) []resource.ConfigValidator {
 	return []resource.ConfigValidator{
+		utils.ConfigValidatorFunc("Validate dialog blocks", func(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+			var data SyncSettingsResourceModel
+			resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			// Writes merge after deletion, so an explicit empty string can manage an empty dialog value.
+			if b := data.BlockDialog; b != nil && b.BannedMessage.IsNull() && b.UnknownMessage.IsNull() && b.EventDetailURL.IsNull() && b.EventDetailText.IsNull() {
+				resp.Diagnostics.AddAttributeError(path.Root("block_dialog"), "Empty block dialog", "Set at least one block_dialog attribute, including an empty string, or omit the block.")
+			}
+			if b := data.RemovableMediaMessages; b != nil && b.BannedMessage.IsNull() && b.RemountMessage.IsNull() {
+				resp.Diagnostics.AddAttributeError(path.Root("removable_media_messages"), "Empty removable media messages", "Set at least one removable_media_messages attribute, including an empty string, or omit the block.")
+			}
+		}),
 		utils.ConfigValidatorFunc("Validate process_overrides", func(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 			var data SyncSettingsResourceModel
 			resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
 			if resp.Diagnostics.HasError() {
 				return
 			}
-			if data.ProcessOverrides.IsNull() || data.ProcessOverrides.IsUnknown() {
-				return
-			}
-
-			// The server requires (type, value) to be unique, and this resource
-			// deletes the tag's settings before writing the new ones, so a
-			// server-side rejection would leave the tag with nothing. Catch it
-			// at plan time instead. Compare the normalized type so the two
-			// accepted spellings of a matcher collide.
-			//
-			// Read the matchers off each element rather than converting the
-			// whole list to structs: an element can be an unknown object while
-			// the list itself is known, e.g. when it comes from a resource that
-			// has not been created yet, and converting that would fail the plan
-			// for a configuration that is perfectly valid.
-			elements := data.ProcessOverrides.Elements()
-			seen := make(map[[2]string]int, len(elements))
-			for i, elem := range elements {
-				obj, ok := elem.(types.Object)
-				if !ok || obj.IsNull() || obj.IsUnknown() {
-					continue
-				}
-				attrs := obj.Attributes()
-				matcher, _ := attrs["type"].(types.String)
-				value, _ := attrs["value"].(types.String)
-				if matcher.IsNull() || matcher.IsUnknown() || value.IsNull() || value.IsUnknown() {
+			for name, overrides := range map[string]types.List{"process_overrides": data.ProcessOverrides, "linux_process_overrides": data.LinuxProcessOverrides} {
+				if overrides.IsNull() || overrides.IsUnknown() {
 					continue
 				}
 
-				key := [2]string{utils.NormalizeEnum(matcher.ValueString(), fileAccessProcessTypePrefix), value.ValueString()}
-				if first, dup := seen[key]; dup {
-					resp.Diagnostics.AddAttributeError(
-						path.Root("process_overrides").AtListIndex(i),
-						"Duplicate process override",
-						fmt.Sprintf("process_overrides must be unique on (type, value); entry %d already matches %s %q.",
-							first, matcher.ValueString(), value.ValueString()),
-					)
-					continue
+				// The server requires (type, value) to be unique, and this resource
+				// deletes the tag's settings before writing the new ones, so a
+				// server-side rejection would leave the tag with nothing. Catch it
+				// at plan time instead. Compare the normalized type so the two
+				// accepted spellings of a matcher collide.
+				//
+				// Read the matchers off each element rather than converting the
+				// whole list to structs: an element can be an unknown object while
+				// the list itself is known, e.g. when it comes from a resource that
+				// has not been created yet, and converting that would fail the plan
+				// for a configuration that is perfectly valid.
+				elements := overrides.Elements()
+				seen := make(map[[2]string]int, len(elements))
+				for i, elem := range elements {
+					obj, ok := elem.(types.Object)
+					if !ok || obj.IsNull() || obj.IsUnknown() {
+						continue
+					}
+					attrs := obj.Attributes()
+					matcher, _ := attrs["type"].(types.String)
+					value, _ := attrs["value"].(types.String)
+					if matcher.IsNull() || matcher.IsUnknown() || value.IsNull() || value.IsUnknown() {
+						continue
+					}
+
+					key := [2]string{utils.NormalizeEnum(matcher.ValueString(), fileAccessProcessTypePrefix), value.ValueString()}
+					if first, dup := seen[key]; dup {
+						resp.Diagnostics.AddAttributeError(
+							path.Root(name).AtListIndex(i),
+							"Duplicate process override",
+							fmt.Sprintf("%s must be unique on (type, value); entry %d already matches %s %q.",
+								name, first, matcher.ValueString(), value.ValueString()),
+						)
+						continue
+					}
+					seen[key] = i
 				}
-				seen[key] = i
 			}
 		}),
 		utils.ConfigValidatorFunc("Validate removable-media policy blocks", func(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
@@ -709,10 +815,58 @@ func (r *SyncSettingsResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
+	// Workshop stores cleared dialog strings as NULL and omits empty messages on read.
+	// Retain configured empty strings, but let changed nonempty values report drift.
+	if prior := data.BlockDialog; prior != nil {
+		fresh := newData.BlockDialog
+		if fresh == nil {
+			fresh = &SyncSettingsBlockDialogModel{}
+		}
+		fresh.BannedMessage = preserveClearedDialogString(prior.BannedMessage, fresh.BannedMessage)
+		fresh.UnknownMessage = preserveClearedDialogString(prior.UnknownMessage, fresh.UnknownMessage)
+		fresh.EventDetailURL = preserveClearedDialogString(prior.EventDetailURL, fresh.EventDetailURL)
+		fresh.EventDetailText = preserveClearedDialogString(prior.EventDetailText, fresh.EventDetailText)
+		if !fresh.BannedMessage.IsNull() || !fresh.UnknownMessage.IsNull() || !fresh.EventDetailURL.IsNull() || !fresh.EventDetailText.IsNull() {
+			newData.BlockDialog = fresh
+		}
+	}
+	if prior := data.RemovableMediaMessages; prior != nil {
+		fresh := newData.RemovableMediaMessages
+		if fresh == nil {
+			fresh = &SyncSettingsRemovableMediaMessagesModel{}
+		}
+		fresh.BannedMessage = preserveClearedDialogString(prior.BannedMessage, fresh.BannedMessage)
+		fresh.RemountMessage = preserveClearedDialogString(prior.RemountMessage, fresh.RemountMessage)
+		if !fresh.BannedMessage.IsNull() || !fresh.RemountMessage.IsNull() {
+			newData.RemovableMediaMessages = fresh
+		}
+	}
+	if !newData.ExecutableIntegrityPolicy.IsNull() {
+		newData.ExecutableIntegrityPolicy = types.StringValue(utils.MatchEnumForm(data.ExecutableIntegrityPolicy.ValueString(), ss.GetExecutableIntegrityPolicy().String(), executableIntegrityPolicyPrefix))
+	}
+	if !newData.NetworkFlowDefaultAction.IsNull() {
+		newData.NetworkFlowDefaultAction = types.StringValue(utils.MatchEnumForm(data.NetworkFlowDefaultAction.ValueString(), ss.GetNetworkExtension().GetFlowDefaultAction().String(), networkFlowDefaultActionPrefix))
+	}
+	if ss.HasProcessOverrides() && len(ss.GetProcessOverrides().GetOverrides()) > 0 {
+		newData.ProcessOverrides = fileAccessProcessOverridesToModel(ctx, ss.GetProcessOverrides().GetOverrides(), data.ProcessOverrides, &resp.Diagnostics)
+	}
+	if ss.HasLinuxProcessOverrides() && len(ss.GetLinuxProcessOverrides().GetOverrides()) > 0 {
+		newData.LinuxProcessOverrides = fileAccessProcessOverridesToModel(ctx, ss.GetLinuxProcessOverrides().GetOverrides(), data.LinuxProcessOverrides, &resp.Diagnostics)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	newData.TelemetryEnabled = r.fetchTelemetryEnabled(ctx, data.Tag.ValueString())
 
 	resp.Diagnostics.Append(resp.Identity.Set(ctx, SyncSettingsIdentityModel{Tag: newData.Tag})...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &newData)...)
+}
+
+func preserveClearedDialogString(prior, fresh types.String) types.String {
+	if fresh.IsNull() && !prior.IsNull() && !prior.IsUnknown() && prior.ValueString() == "" {
+		return prior
+	}
+	return fresh
 }
 
 func (r *SyncSettingsResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -934,6 +1088,7 @@ func syncSettingsModelToProto(ctx context.Context, m *SyncSettingsResourceModel)
 
 	b := apipb.SyncSettings_builder{
 		Tag:                                     m.Tag.ValueString(),
+		DisableExecutableIntegrityRecheck:       tfBoolToPtr(m.DisableExecutableIntegrityRecheck),
 		BatchSize:                               tfInt64ToUint32Ptr(m.BatchSize),
 		EnableTransitiveRules:                   tfBoolToPtr(m.EnableTransitiveRules),
 		EnableAllEventUpload:                    tfBoolToPtr(m.EnableAllEventUpload),
@@ -945,6 +1100,22 @@ func syncSettingsModelToProto(ctx context.Context, m *SyncSettingsResourceModel)
 		PushNotificationFullSyncIntervalSeconds: tfInt64ToUint32Ptr(m.PushSyncInterval),
 	}
 
+	if !m.ExecutableIntegrityPolicy.IsNull() && !m.ExecutableIntegrityPolicy.IsUnknown() {
+		b.ExecutableIntegrityPolicy = apipb.ExecutableIntegrityPolicy(apipb.ExecutableIntegrityPolicy_value[utils.NormalizeEnum(m.ExecutableIntegrityPolicy.ValueString(), executableIntegrityPolicyPrefix)]).Enum()
+	}
+	if bd := m.BlockDialog; bd != nil {
+		b.BlockDialog = apipb.SyncSettings_BlockDialog_builder{BannedMessage: tfStringToPtr(bd.BannedMessage), UnknownMessage: tfStringToPtr(bd.UnknownMessage), EventDetailUrl: tfStringToPtr(bd.EventDetailURL), EventDetailText: tfStringToPtr(bd.EventDetailText)}.Build()
+	}
+	if rm := m.RemovableMediaMessages; rm != nil {
+		b.RemovableMediaMessages = apipb.SyncSettings_RemovableMediaMessages_builder{BannedMessage: tfStringToPtr(rm.BannedMessage), RemountMessage: tfStringToPtr(rm.RemountMessage)}.Build()
+	}
+	if !m.LinuxProcessOverrides.IsNull() && !m.LinuxProcessOverrides.IsUnknown() {
+		overrides := fileAccessProcessOverridesToProto(ctx, m.LinuxProcessOverrides, &diags)
+		if diags.HasError() {
+			return nil, diags
+		}
+		b.LinuxProcessOverrides = apipb.SyncSettings_ProcessOverrides_builder{Overrides: overrides}.Build()
+	}
 	if !m.ClientMode.IsNull() && !m.ClientMode.IsUnknown() {
 		b.ClientMode = apipb.ClientMode(apipb.ClientMode_value[m.ClientMode.ValueString()])
 	}
@@ -1104,21 +1275,44 @@ func syncSettingsProtoToModel(ctx context.Context, ss *apipb.SyncSettings) (Sync
 	var diags diag.Diagnostics
 
 	m := SyncSettingsResourceModel{
-		Tag:                       types.StringValue(ss.GetTag()),
-		BatchSize:                 uint32PtrToTFInt64(ss.BatchSize),
-		EnableTransitiveRules:     boolPtrToTF(ss.EnableTransitiveRules),
-		EnableAllEventUpload:      boolPtrToTF(ss.EnableAllEventUpload),
-		AutoBundleInventory:       boolPtrToTF(ss.AutoBundleInventory),
-		StorePlatformBinaryEvents: boolPtrToTF(ss.StorePlatformBinaryEvents),
-		AllowedPathRegex:          stringPtrToTF(ss.AllowedPathRegex),
-		BlockedPathRegex:          stringPtrToTF(ss.BlockedPathRegex),
-		FullSyncInterval:          uint32PtrToTFInt64(ss.FullSyncIntervalSeconds),
-		PushSyncInterval:          uint32PtrToTFInt64(ss.PushNotificationFullSyncIntervalSeconds),
+		Tag:                               types.StringValue(ss.GetTag()),
+		DisableExecutableIntegrityRecheck: boolPtrToTF(ss.DisableExecutableIntegrityRecheck),
+		BatchSize:                         uint32PtrToTFInt64(ss.BatchSize),
+		EnableTransitiveRules:             boolPtrToTF(ss.EnableTransitiveRules),
+		EnableAllEventUpload:              boolPtrToTF(ss.EnableAllEventUpload),
+		AutoBundleInventory:               boolPtrToTF(ss.AutoBundleInventory),
+		StorePlatformBinaryEvents:         boolPtrToTF(ss.StorePlatformBinaryEvents),
+		AllowedPathRegex:                  stringPtrToTF(ss.AllowedPathRegex),
+		BlockedPathRegex:                  stringPtrToTF(ss.BlockedPathRegex),
+		FullSyncInterval:                  uint32PtrToTFInt64(ss.FullSyncIntervalSeconds),
+		PushSyncInterval:                  uint32PtrToTFInt64(ss.PushNotificationFullSyncIntervalSeconds),
 		// telemetry_enabled is backed by the separate TelemetryConfig RPCs and
 		// is populated by the caller (Read), not from SyncSettings.
 		TelemetryEnabled: types.BoolNull(),
 	}
 
+	m.ExecutableIntegrityPolicy = types.StringNull()
+	if ss.HasExecutableIntegrityPolicy() && ss.GetExecutableIntegrityPolicy() != apipb.ExecutableIntegrityPolicy_EXECUTABLE_INTEGRITY_POLICY_UNSPECIFIED {
+		m.ExecutableIntegrityPolicy = types.StringValue(utils.ShortEnum(ss.GetExecutableIntegrityPolicy().String(), executableIntegrityPolicyPrefix))
+	}
+	if bd := ss.GetBlockDialog(); bd != nil {
+		m.BlockDialog = &SyncSettingsBlockDialogModel{BannedMessage: stringPtrToTF(bd.BannedMessage), UnknownMessage: stringPtrToTF(bd.UnknownMessage), EventDetailURL: stringPtrToTF(bd.EventDetailUrl), EventDetailText: stringPtrToTF(bd.EventDetailText)}
+	}
+	if rm := ss.GetRemovableMediaMessages(); rm != nil {
+		m.RemovableMediaMessages = &SyncSettingsRemovableMediaMessagesModel{BannedMessage: stringPtrToTF(rm.BannedMessage), RemountMessage: stringPtrToTF(rm.RemountMessage)}
+	}
+	m.LinuxProcessOverrides = types.ListNull(fileAccessProcessOverrideObjectType)
+	if ss.HasLinuxProcessOverrides() {
+		overrides := ss.GetLinuxProcessOverrides().GetOverrides()
+		if len(overrides) == 0 {
+			m.LinuxProcessOverrides = types.ListValueMust(fileAccessProcessOverrideObjectType, nil)
+		} else {
+			m.LinuxProcessOverrides = fileAccessProcessOverridesToModel(ctx, overrides, types.ListNull(fileAccessProcessOverrideObjectType), &diags)
+			if diags.HasError() {
+				return m, diags
+			}
+		}
+	}
 	if ss.GetClientMode() != apipb.ClientMode_UNKNOWN_CLIENT_MODE {
 		m.ClientMode = types.StringValue(ss.GetClientMode().String())
 	} else {
@@ -1132,8 +1326,7 @@ func syncSettingsProtoToModel(ctx context.Context, ss *apipb.SyncSettings) (Sync
 			m.NetworkExtensionEnabled = boolPtrToTF(ne.Enable)
 		}
 		if ne.GetFlowDefaultAction() != apipb.NetworkFlowDefaultAction_NETWORK_FLOW_DEFAULT_ACTION_UNSPECIFIED {
-			// The canonical short spelling. A config using the prefixed form
-			// does not diff against it: enumForm treats the two as equal.
+			// Read preserves a configured alias; imports use the short spelling.
 			m.NetworkFlowDefaultAction = types.StringValue(
 				utils.ShortEnum(ne.GetFlowDefaultAction().String(), networkFlowDefaultActionPrefix))
 		}
@@ -1147,7 +1340,7 @@ func syncSettingsProtoToModel(ctx context.Context, ss *apipb.SyncSettings) (Sync
 		if len(overrides) == 0 {
 			m.ProcessOverrides = types.ListValueMust(fileAccessProcessOverrideObjectType, nil)
 		} else {
-			m.ProcessOverrides = fileAccessProcessOverridesToModel(ctx, overrides, &diags)
+			m.ProcessOverrides = fileAccessProcessOverridesToModel(ctx, overrides, types.ListNull(fileAccessProcessOverrideObjectType), &diags)
 			if diags.HasError() {
 				return m, diags
 			}
