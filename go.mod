@@ -3,9 +3,9 @@ module github.com/northpolesec/terraform-provider-nps
 go 1.26.0
 
 require (
-	buf.build/gen/go/northpolesec/protos/protocolbuffers/go v1.36.12-20261203160057-89c3a0cdbf63.2
-	buf.build/gen/go/northpolesec/workshop-api/grpc/go v1.6.2-20261204232154-2d95595b1afe.1
-	buf.build/gen/go/northpolesec/workshop-api/protocolbuffers/go v1.36.12-20261204232154-2d95595b1afe.2
+	buf.build/gen/go/northpolesec/protos/protocolbuffers/go v1.36.12-20261209154211-9e3cd1d3942d.2
+	buf.build/gen/go/northpolesec/workshop-api/grpc/go v1.6.2-20261210221930-eb12dd0fd2f7.1
+	buf.build/gen/go/northpolesec/workshop-api/protocolbuffers/go v1.36.12-20261210221930-eb12dd0fd2f7.2
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/hashicorp/terraform-plugin-framework v1.19.0
 	github.com/hashicorp/terraform-plugin-framework-validators v0.19.0
