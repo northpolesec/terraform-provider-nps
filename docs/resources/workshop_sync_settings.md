@@ -21,6 +21,30 @@ resource "nps_workshop_sync_settings" "dev_settings" {
 
   client_mode = "MONITOR"
 
+  block_dialog {
+    banned_message    = "This application is blocked. Contact IT for help."
+    unknown_message   = "This application needs approval."
+    event_detail_url  = "https://help.example.com/application"
+    event_detail_text = "Ask IT"
+  }
+
+  # Empty strings use the host profile, then Santa defaults.
+  # Omit a block to leave its setting unmanaged.
+  removable_media_messages {
+    banned_message  = "Removable media is blocked."
+    remount_message = "Removable media has restricted access."
+  }
+
+  executable_integrity_policy          = "ENFORCE"
+  disable_executable_integrity_recheck = false
+
+  linux_process_overrides = [{
+    type              = "BINARY_PATH"
+    value             = "/usr/bin/example"
+    action            = "DENY"
+    allow_read_access = false
+  }]
+
   # Set to an empty string to explicitly clear a value inherited from a
   # lower-precedence tag. Omit the attribute entirely to leave it unset.
   allowed_path_regex = ""
@@ -63,13 +87,17 @@ resource "nps_workshop_sync_settings" "dev_settings" {
 - `allowed_path_regex` (String) Regex matching paths whose executions are allowed. Set to an empty string to explicitly clear any lower-precedence tag's value.
 - `auto_bundle_inventory` (Boolean) Kill switch for automatically requesting bundle inventory from hosts for allow-unknown events. Leaving it unset inherits the value from a lower-precedence tag, which resolves to the global default of `true` unless another tag sets it to `false`.
 - `batch_size` (Number) Number of events a host uploads per request.
+- `block_dialog` (Block, Optional) Default block dialog text. Rule-specific values take precedence. Unset or empty values use the host configuration profile, then Santa defaults. The highest-priority tag supplies all four values. An empty string clears its stored value. If all values are empty, the setting is unmanaged. Set at least one attribute or omit the block. (see [below for nested schema](#nestedblock--block_dialog))
 - `blocked_path_regex` (String) Regex matching paths whose executions are blocked. Set to an empty string to explicitly clear any lower-precedence tag's value.
 - `cel_fallback_rule` (Block List) CEL fallback rules evaluated when no static rule matches. The block may be repeated; the order is preserved. (see [below for nested schema](#nestedblock--cel_fallback_rule))
 - `client_mode` (String) Santa client mode for hosts in this tag. One of: `MONITOR`, `LOCKDOWN`, `STANDALONE`.
+- `disable_executable_integrity_recheck` (Boolean) Skip the content recheck before Santa reuses a cached allow for executables whose signatures the kernel does not enforce. Omit to leave unmanaged.
 - `enable_all_event_upload` (Boolean) Whether hosts upload every execution event rather than only blocked and unknown ones.
 - `enable_transitive_rules` (Boolean) Whether transitive rule creation is enabled.
 - `encrypted_removable_media_policy` (Block, Optional) Override removable-media policy for encrypted volumes. If unset, encrypted volumes follow removable_media_policy. (see [below for nested schema](#nestedblock--encrypted_removable_media_policy))
+- `executable_integrity_policy` (String) Executable integrity policy for Santa sync v2. One of: ENFORCE, REPORT, IGNORE. The EXECUTABLE_INTEGRITY_POLICY_-prefixed aliases are accepted. Omit to leave unmanaged.
 - `full_sync_interval` (Number) Seconds between full syncs. Must be between `60` and `86400` when set.
+- `linux_process_overrides` (Attributes List) Processes composed into Linux file access rules. Only BINARY_PATH matchers are permitted. The highest-priority tag supplies the whole list. Omit to inherit; an empty list declares no overrides. (see [below for nested schema](#nestedatt--linux_process_overrides))
 - `network_extension_enabled` (Boolean) Whether the Santa network extension is enabled.
 - `network_flow_default_action` (String) Default action applied to network flows that match no network flow rule. One of: `ALLOW`, `DENY`. The `NETWORK_FLOW_DEFAULT_ACTION_`-prefixed spellings are accepted aliases.
 - `network_mount` (Block, Optional) Network mount handling settings. (see [below for nested schema](#nestedblock--network_mount))
@@ -79,10 +107,22 @@ resource "nps_workshop_sync_settings" "dev_settings" {
 
 Unset leaves the field unspecified (lower-precedence tag applies); an empty list explicitly declares no overrides. Each entry must be unique on `(type, value)`, and `action` must be concrete here since there is no rule to inherit from. (see [below for nested schema](#nestedatt--process_overrides))
 - `push_sync_interval` (Number) Seconds between full syncs requested via push notifications (proto field `push_notification_full_sync_interval_seconds`). Must be between `60` and `86400` when set.
+- `removable_media_messages` (Block, Optional) Dialog messages for removable media policies. Unset or empty values use the host configuration profile, then Santa defaults. The highest-priority tag supplies both messages. An empty string clears its stored value. If all values are empty, the setting is unmanaged. Set at least one attribute or omit the block. (see [below for nested schema](#nestedblock--removable_media_messages))
 - `removable_media_policy` (Block, Optional) Baseline removable-media policy applied to every mount. (see [below for nested schema](#nestedblock--removable_media_policy))
 - `store_platform_binary_events` (Boolean) Whether Workshop writes a per-event row for every execution it allowed because the binary ships with the OS (`ALLOW_PLATFORM`). These are the highest-volume decision by a wide margin, so storage is opt-in: leaving it unset keeps only the aggregate counts. Workshop-side only, never sent to the Santa agent.
 - `telemetry_enabled` (Boolean) Whether telemetry upload is enabled for hosts in this tag. Backed by the tag's `TelemetryConfig` (managed via the `UpdateTelemetryConfig` RPC), not by `SyncSettings`. Leaving it unset removes any `TelemetryConfig` for the tag so a lower-precedence tag applies. Requires the telemetry feature to be enabled for the tenant.
 - `telemetry_filter_expressions` (List of String) CEL expressions filtering telemetry events. Unset leaves the field unspecified (lower-precedence tag applies); an empty list explicitly clears the inherited value.
+
+<a id="nestedblock--block_dialog"></a>
+### Nested Schema for `block_dialog`
+
+Optional:
+
+- `banned_message` (String) Message for a rule-blocked binary when the rule has no custom_msg. Supports basic HTML.
+- `event_detail_text` (String) Open button label when the rule has no event_detail_button_label. At most 48 characters.
+- `event_detail_url` (String) URL opened by the Open button when the rule has no custom_url. Supports Santa URL placeholders.
+- `unknown_message` (String) Message when Lockdown blocks a binary that no rule covers. Supports basic HTML.
+
 
 <a id="nestedblock--cel_fallback_rule"></a>
 ### Nested Schema for `cel_fallback_rule`
@@ -105,6 +145,29 @@ Optional:
 
 - `action` (String) Policy action. One of: `ALLOW`, `BLOCK`, `REMOUNT`. When `REMOUNT`, `remount_flags` specifies the mount flags to apply.
 - `remount_flags` (List of String) Mount flags applied when `action` is `REMOUNT` (e.g. `["nodev", "nosuid"]`).
+
+
+<a id="nestedatt--linux_process_overrides"></a>
+### Nested Schema for `linux_process_overrides`
+
+Required:
+
+- `action` (String) The action composed rules take for the process. The possible values are: `ALLOW`, `AUDIT`, and `DENY`. Required here: composition order is derived from the action, and there is no rule outcome to inherit.
+
+`DENY` does not by itself stop the process reading the files: an unset `allow_read_access` inherits the composed rule's value, so set `allow_read_access` to `false` as well to deny reads.
+
+The `FILE_ACCESS_PROCESS_ACTION_`-prefixed spellings are accepted aliases.
+- `type` (String) Process matcher type. Must be BINARY_PATH or FILE_ACCESS_PROCESS_TYPE_BINARY_PATH.
+- `value` (String) Process binary path, from 1 to 1024 bytes.
+
+Optional:
+
+- `allow_read_access` (Boolean) Overrides the composed rule's `allow_read_access` for this process. Unset inherits it.
+- `block_message` (String) Overrides the composed rule's `block_message` for this process. Unset inherits it.
+- `enable_silent_mode` (Boolean) Overrides the composed rule's `enable_silent_mode` for this process. Unset inherits it.
+- `enable_silent_tty_mode` (Boolean) Overrides the composed rule's `enable_silent_tty_mode` for this process. Unset inherits it.
+- `event_detail_text` (String) Overrides the composed rule's `event_detail_text` for this process. Unset inherits it.
+- `event_detail_url` (String) Overrides the composed rule's `event_detail_url` for this process. Unset inherits it.
 
 
 <a id="nestedblock--network_mount"></a>
@@ -159,6 +222,15 @@ Optional:
 - `enable_silent_tty_mode` (Boolean) Overrides the composed rule's `enable_silent_tty_mode` for this process. Unset inherits it.
 - `event_detail_text` (String) Overrides the composed rule's `event_detail_text` for this process. Unset inherits it.
 - `event_detail_url` (String) Overrides the composed rule's `event_detail_url` for this process. Unset inherits it.
+
+
+<a id="nestedblock--removable_media_messages"></a>
+### Nested Schema for `removable_media_messages`
+
+Optional:
+
+- `banned_message` (String) Message when Santa blocks a removable media mount.
+- `remount_message` (String) Message when Santa remounts removable media with restricted flags.
 
 
 <a id="nestedblock--removable_media_policy"></a>

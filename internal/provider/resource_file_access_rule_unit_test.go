@@ -172,7 +172,7 @@ func TestFileAccessProcessOverridesRoundTrip(t *testing.T) {
 		t.Error("unset block_message was sent as present")
 	}
 
-	got := fileAccessProcessOverridesToModel(ctx, overrides, &diags)
+	got := fileAccessProcessOverridesToModel(ctx, overrides, types.ListNull(fileAccessProcessOverrideObjectType), &diags)
 	if diags.HasError() {
 		t.Fatalf("to model: %v", diags)
 	}
@@ -183,7 +183,7 @@ func TestFileAccessProcessOverridesRoundTrip(t *testing.T) {
 
 func TestFileAccessProcessOverridesEmptyIsNull(t *testing.T) {
 	var diags diag.Diagnostics
-	got := fileAccessProcessOverridesToModel(context.Background(), nil, &diags)
+	got := fileAccessProcessOverridesToModel(context.Background(), nil, types.ListNull(fileAccessProcessOverrideObjectType), &diags)
 	if !got.IsNull() {
 		t.Errorf("got %v, want a null list", got)
 	}

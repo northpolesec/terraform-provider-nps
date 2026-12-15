@@ -214,21 +214,33 @@ func fileAccessProcessOverridesToProto(ctx context.Context, l types.List, diags 
 }
 
 // fileAccessProcessOverridesToModel converts the proto process overrides to the
-// list attribute value, writing the canonical short enum spellings. A field the
+// list attribute value, preserving prior enum spellings. A field the
 // server reports as absent stays null, so it keeps reading as "inherit".
-func fileAccessProcessOverridesToModel(ctx context.Context, overrides []*apipb.FileAccessRule_ProcessOverride, diags *diag.Diagnostics) types.List {
+func fileAccessProcessOverridesToModel(ctx context.Context, overrides []*apipb.FileAccessRule_ProcessOverride, prior types.List, diags *diag.Diagnostics) types.List {
 	if len(overrides) == 0 {
 		return types.ListNull(fileAccessProcessOverrideObjectType)
 	}
 
+	previous := map[[2]string]fileAccessProcessOverrideModel{}
+	if !prior.IsNull() && !prior.IsUnknown() {
+		var entries []fileAccessProcessOverrideModel
+		diags.Append(prior.ElementsAs(ctx, &entries, false)...)
+		if diags.HasError() {
+			return types.ListNull(fileAccessProcessOverrideObjectType)
+		}
+		for _, entry := range entries {
+			previous[[2]string{utils.NormalizeEnum(entry.Type.ValueString(), fileAccessProcessTypePrefix), entry.Value.ValueString()}] = entry
+		}
+	}
 	ms := make([]fileAccessProcessOverrideModel, 0, len(overrides))
 	for _, o := range overrides {
+		old := previous[[2]string{o.GetType().String(), o.GetValue()}]
 		m := fileAccessProcessOverrideModel{
-			Type:  types.StringValue(utils.ShortEnum(o.GetType().String(), fileAccessProcessTypePrefix)),
+			Type:  types.StringValue(utils.MatchEnumForm(old.Type.ValueString(), o.GetType().String(), fileAccessProcessTypePrefix)),
 			Value: types.StringValue(o.GetValue()),
 		}
 		if o.GetAction() != apipb.FileAccessProcessAction_FILE_ACCESS_PROCESS_ACTION_UNSPECIFIED {
-			m.Action = types.StringValue(utils.ShortEnum(o.GetAction().String(), fileAccessProcessActionPrefix))
+			m.Action = types.StringValue(utils.MatchEnumForm(old.Action.ValueString(), o.GetAction().String(), fileAccessProcessActionPrefix))
 		}
 		if o.HasAllowReadAccess() {
 			m.AllowReadAccess = types.BoolValue(o.GetAllowReadAccess())
@@ -664,7 +676,7 @@ func (r *FileAccessRuleResource) Read(ctx context.Context, req resource.ReadRequ
 	if len(rule.GetProcessTeamIds()) > 0 {
 		data.ProcessTeamIds, _ = types.ListValueFrom(ctx, types.StringType, rule.GetProcessTeamIds())
 	}
-	data.ProcessOverrides = fileAccessProcessOverridesToModel(ctx, rule.GetProcessOverrides(), &resp.Diagnostics)
+	data.ProcessOverrides = fileAccessProcessOverridesToModel(ctx, rule.GetProcessOverrides(), data.ProcessOverrides, &resp.Diagnostics)
 
 	// Set the identity
 	resp.Diagnostics.Append(resp.Identity.Set(ctx, FileAccessRuleIdentityModel{Id: data.Id})...)
@@ -859,7 +871,7 @@ func (r *FileAccessRuleResource) List(ctx context.Context, req list.ListRequest,
 					AllowReadAccess:           types.BoolValue(rule.GetAllowReadAccess()),
 					BlockViolations:           types.BoolValue(rule.GetBlockViolations()),
 					RuleType:                  types.StringValue(fileAccessRuleTypeFriendlyName(rule.GetRuleType())),
-					ProcessOverrides:          fileAccessProcessOverridesToModel(ctx, rule.GetProcessOverrides(), &result.Diagnostics),
+					ProcessOverrides:          fileAccessProcessOverridesToModel(ctx, rule.GetProcessOverrides(), types.ListNull(fileAccessProcessOverrideObjectType), &result.Diagnostics),
 					EnableSilentMode:          types.BoolValue(rule.GetEnableSilentMode()),
 					EnableSilentTtyMode:       types.BoolValue(rule.GetEnableSilentTtyMode()),
 					PathLiterals:              toListOrNull(rule.GetPathLiterals()),

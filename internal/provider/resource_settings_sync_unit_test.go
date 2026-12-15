@@ -568,6 +568,7 @@ func TestSyncSettingsProcessOverridesRejectsDuplicates(t *testing.T) {
 		if diags := st.Set(ctx, SyncSettingsResourceModel{
 			Tag:                        types.StringValue("dev"),
 			ProcessOverrides:           list,
+			LinuxProcessOverrides:      types.ListNull(fileAccessProcessOverrideObjectType),
 			TelemetryFilterExpressions: types.ListNull(types.StringType),
 		}); diags.HasError() {
 			t.Fatalf("building config: %v", diags)
@@ -668,6 +669,7 @@ func TestSyncSettingsProcessOverridesSkipsUnknownEntries(t *testing.T) {
 			if diags := st.Set(ctx, SyncSettingsResourceModel{
 				Tag:                        types.StringValue("dev"),
 				ProcessOverrides:           list,
+				LinuxProcessOverrides:      types.ListNull(fileAccessProcessOverrideObjectType),
 				TelemetryFilterExpressions: types.ListNull(types.StringType),
 			}); diags.HasError() {
 				t.Fatalf("building config: %v", diags)
