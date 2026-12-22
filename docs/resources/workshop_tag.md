@@ -3,12 +3,12 @@
 page_title: "nps_workshop_tag Resource - nps"
 subcategory: ""
 description: |-
-  The nps_workshop_tag resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the nps_workshop_tag_order resource. A tag that is not in the ordering will not apply to any host. Use nps_workshop_tag_order to enable a tag and set its precedence relative to other tags.
+  The nps_workshop_tag resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the nps_workshop_tag_order resource. A tag that is not in the ordering will not apply to any host. Use nps_workshop_tag_order to enable a tag and set its precedence relative to other tags. When you import a tag, the provider reads every group, department and cost center that has the tag and writes them to state. List all of them in your configuration. If the configuration omits one, the next apply removes the tag from it.
 ---
 
 # nps_workshop_tag (Resource)
 
-The `nps_workshop_tag` resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the `nps_workshop_tag_order` resource. A tag that is not in the ordering will not apply to any host. Use `nps_workshop_tag_order` to enable a tag and set its precedence relative to other tags.
+The `nps_workshop_tag` resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the `nps_workshop_tag_order` resource. A tag that is not in the ordering will not apply to any host. Use `nps_workshop_tag_order` to enable a tag and set its precedence relative to other tags. When you import a tag, the provider reads every group, department and cost center that has the tag and writes them to state. List all of them in your configuration. If the configuration omits one, the next apply removes the tag from it.
 
 ## Example Usage
 
@@ -39,5 +39,15 @@ resource "nps_workshop_tag" "dev" {
 
 - `cost_center_names` (Set of String) Names of cost centers this tag should be assigned to. Workshop derives cost centers from the cost center attribute of directory users, so a cost center exists only while at least one user has it. The provider merges this tag into the cost center's existing tags. A name that matches no cost center is an error.
 - `department_names` (Set of String) Names of departments this tag should be assigned to. Workshop derives departments from the department attribute of directory users, so a department exists only while at least one user has it. The provider merges this tag into the department's existing tags. A name that matches no department is an error.
-- `group_idp_ids` (Set of String) Identity-provider IDs of directory groups this tag should be assigned to. Resolved and merged the same way as `group_names`.
-- `group_names` (Set of String) Names of directory groups this tag should be assigned to. Workshop manages group tags by internal ID; the provider resolves each name via `ListGroups` and merges this tag into the group's existing tags. A name that matches zero or more than one group is an error.
+- `group_idp_ids` (Set of String) Identity-provider IDs of directory groups this tag should be assigned to. Resolved and merged the same way as `group_names`. After an import, state lists a group here only when its name is empty or matches more than one group. See `group_names`.
+- `group_names` (Set of String) Names of directory groups this tag should be assigned to. Workshop manages group tags by internal ID; the provider resolves each name via `ListGroups` and merges this tag into the group's existing tags. A name that matches zero or more than one group is an error. After an import, state lists each group that has the tag by its name. If the name is empty or matches more than one group, state lists the group in `group_idp_ids` instead. If your configuration lists an imported group by identity-provider ID, the first plan moves it from `group_names` to `group_idp_ids`, and the apply makes no change in Workshop.
+
+## Import
+
+The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
+
+```shell
+# Import a tag by its name. The import also reads every group, department and
+# cost center that has the tag, so list them in the configuration.
+terraform import nps_workshop_tag.dev dev
+```

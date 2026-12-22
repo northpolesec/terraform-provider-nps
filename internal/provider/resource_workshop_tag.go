@@ -96,8 +96,8 @@ func (r *TagResource) Metadata(ctx context.Context, req resource.MetadataRequest
 
 func (r *TagResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description:         "The nps_workshop_tag resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the nps_workshop_tag_order resource. A tag that is not in the ordering will not apply to any host. Use nps_workshop_tag_order to enable a tag and set its precedence relative to other tags.",
-		MarkdownDescription: "The `nps_workshop_tag` resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the `nps_workshop_tag_order` resource. A tag that is not in the ordering will not apply to any host. Use `nps_workshop_tag_order` to enable a tag and set its precedence relative to other tags.",
+		Description:         "The nps_workshop_tag resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the nps_workshop_tag_order resource. A tag that is not in the ordering will not apply to any host. Use nps_workshop_tag_order to enable a tag and set its precedence relative to other tags. When you import a tag, the provider reads every group, department and cost center that has the tag and writes them to state. List all of them in your configuration. If the configuration omits one, the next apply removes the tag from it.",
+		MarkdownDescription: "The `nps_workshop_tag` resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the `nps_workshop_tag_order` resource. A tag that is not in the ordering will not apply to any host. Use `nps_workshop_tag_order` to enable a tag and set its precedence relative to other tags. When you import a tag, the provider reads every group, department and cost center that has the tag and writes them to state. List all of them in your configuration. If the configuration omits one, the next apply removes the tag from it.",
 
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
@@ -106,14 +106,14 @@ func (r *TagResource) Schema(ctx context.Context, req resource.SchemaRequest, re
 				Required:            true,
 			},
 			"group_names": schema.SetAttribute{
-				Description:         "Names of directory groups this tag should be assigned to. Workshop manages group tags by internal ID; the provider resolves each name via ListGroups and merges this tag into the group's existing tags. A name that matches zero or more than one group is an error.",
-				MarkdownDescription: "Names of directory groups this tag should be assigned to. Workshop manages group tags by internal ID; the provider resolves each name via `ListGroups` and merges this tag into the group's existing tags. A name that matches zero or more than one group is an error.",
+				Description:         "Names of directory groups this tag should be assigned to. Workshop manages group tags by internal ID; the provider resolves each name via ListGroups and merges this tag into the group's existing tags. A name that matches zero or more than one group is an error. After an import, state lists each group that has the tag by its name. If the name is empty or matches more than one group, state lists the group in group_idp_ids instead. If your configuration lists an imported group by identity-provider ID, the first plan moves it from group_names to group_idp_ids, and the apply makes no change in Workshop.",
+				MarkdownDescription: "Names of directory groups this tag should be assigned to. Workshop manages group tags by internal ID; the provider resolves each name via `ListGroups` and merges this tag into the group's existing tags. A name that matches zero or more than one group is an error. After an import, state lists each group that has the tag by its name. If the name is empty or matches more than one group, state lists the group in `group_idp_ids` instead. If your configuration lists an imported group by identity-provider ID, the first plan moves it from `group_names` to `group_idp_ids`, and the apply makes no change in Workshop.",
 				Optional:            true,
 				ElementType:         types.StringType,
 			},
 			"group_idp_ids": schema.SetAttribute{
-				Description:         "Identity-provider IDs of directory groups this tag should be assigned to. Resolved and merged the same way as group_names.",
-				MarkdownDescription: "Identity-provider IDs of directory groups this tag should be assigned to. Resolved and merged the same way as `group_names`.",
+				Description:         "Identity-provider IDs of directory groups this tag should be assigned to. Resolved and merged the same way as group_names. After an import, state lists a group here only when its name is empty or matches more than one group. See group_names.",
+				MarkdownDescription: "Identity-provider IDs of directory groups this tag should be assigned to. Resolved and merged the same way as `group_names`. After an import, state lists a group here only when its name is empty or matches more than one group. See `group_names`.",
 				Optional:            true,
 				ElementType:         types.StringType,
 			},
@@ -165,10 +165,8 @@ func modelGroupRefs(ctx context.Context, data TagResourceModel, diags *diag.Diag
 	return refs
 }
 
-// resolveGroup looks up the single group matching ref. It returns
-// errNotFound if no group matches, and an error if more than one does.
-func (r *TagResource) resolveGroup(ctx context.Context, ref groupRef) (*apipb.Group, error) {
-	filter := fmt.Sprintf("%s = %q", ref.field, ref.value)
+// An empty filter lists every group.
+func (r *TagResource) listGroups(ctx context.Context, filter string) ([]*apipb.Group, error) {
 	groups, err := collectPages(func(page int) ([]*apipb.Group, bool, error) {
 		ret, err := r.client.ListGroups(ctx, apipb.ListGroupsRequest_builder{
 			Filter:   proto.String(filter),
@@ -185,6 +183,16 @@ func (r *TagResource) resolveGroup(ctx context.Context, ref groupRef) (*apipb.Gr
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list groups with filter %q: %w", filter, err)
+	}
+	return groups, nil
+}
+
+// resolveGroup looks up the single group matching ref. It returns
+// errNotFound if no group matches, and an error if more than one does.
+func (r *TagResource) resolveGroup(ctx context.Context, ref groupRef) (*apipb.Group, error) {
+	groups, err := r.listGroups(ctx, fmt.Sprintf("%s = %q", ref.field, ref.value))
+	if err != nil {
+		return nil, err
 	}
 
 	// Filter to exact matches defensively, in case the server treats the
@@ -293,15 +301,23 @@ func setStrings(ctx context.Context, s types.Set, diags *diag.Diagnostics) []str
 	return out
 }
 
-func (k namedKind) resolve(ctx context.Context, name string) (namedTarget, error) {
-	filter := fmt.Sprintf("name = %q", name)
+// An empty filter lists every target of the kind.
+func (k namedKind) listAll(ctx context.Context, filter string) ([]namedTarget, error) {
 	targets, err := collectPages(func(page int) ([]namedTarget, bool, error) {
 		return k.list(ctx, filter, page)
 	}, func(t namedTarget) string {
 		return t.name
 	})
 	if err != nil {
-		return namedTarget{}, fmt.Errorf("failed to list %ss with filter %q: %w", k.noun, filter, err)
+		return nil, fmt.Errorf("failed to list %ss with filter %q: %w", k.noun, filter, err)
+	}
+	return targets, nil
+}
+
+func (k namedKind) resolve(ctx context.Context, name string) (namedTarget, error) {
+	targets, err := k.listAll(ctx, fmt.Sprintf("name = %q", name))
+	if err != nil {
+		return namedTarget{}, err
 	}
 
 	// Match exactly, in case the server treats the filter as a substring or
@@ -529,11 +545,31 @@ func (r *TagResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 		return
 	}
 
-	// Reconcile group assignments: keep only the groups that still exist and
-	// still carry this tag. Anything else has drifted and will be re-applied
-	// on the next plan.
-	refs := modelGroupRefs(ctx, data, &resp.Diagnostics)
+	imported, diags := req.Private.GetKey(ctx, importedKey)
+	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if imported != nil {
+		r.discoverAssignments(ctx, &data, &resp.Diagnostics)
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, importedKey, nil)...)
+	} else {
+		r.reconcileAssignments(ctx, &data, &resp.Diagnostics)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: data.Name})...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+// reconcileAssignments keeps only the groups, departments and cost centers in
+// data that still exist and still carry the tag. Anything else has drifted and
+// will be re-applied on the next plan.
+func (r *TagResource) reconcileAssignments(ctx context.Context, data *TagResourceModel, diags *diag.Diagnostics) {
+	refs := modelGroupRefs(ctx, *data, diags)
+	if diags.HasError() {
 		return
 	}
 
@@ -545,7 +581,7 @@ func (r *TagResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 			continue
 		}
 		if err != nil {
-			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve group %s %q: %v", ref.field, ref.value, err))
+			diags.AddError("Client Error", fmt.Sprintf("Failed to resolve group %s %q: %v", ref.field, ref.value, err))
 			return
 		}
 		if !slices.Contains(g.GetTags(), tag) {
@@ -560,9 +596,9 @@ func (r *TagResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 	}
 
 	for _, k := range r.namedKinds() {
-		targets, err := k.resolveAll(ctx, setStrings(ctx, *k.attr(&data), &resp.Diagnostics), true)
+		targets, err := k.resolveAll(ctx, setStrings(ctx, *k.attr(data), diags), true)
 		if err != nil {
-			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Failed to resolve %s: %v", k.noun, err))
+			diags.AddError("Client Error", fmt.Sprintf("Failed to resolve %s: %v", k.noun, err))
 			return
 		}
 		var kept []string
@@ -571,17 +607,62 @@ func (r *TagResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 				kept = append(kept, t.name)
 			}
 		}
-		*k.attr(&data) = stringSetOrNull(ctx, kept, &resp.Diagnostics)
+		*k.attr(data) = stringSetOrNull(ctx, kept, diags)
 	}
 
-	data.GroupNames = stringSetOrNull(ctx, names, &resp.Diagnostics)
-	data.GroupIdpIds = stringSetOrNull(ctx, idpIDs, &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
+	data.GroupNames = stringSetOrNull(ctx, names, diags)
+	data.GroupIdpIds = stringSetOrNull(ctx, idpIDs, diags)
+}
+
+// discoverAssignments sets data to every group, department and cost center
+// that carries the tag. Read runs it once after an import, because the
+// imported state lists no targets to reconcile. A group goes in group_names,
+// or in group_idp_ids when its name is empty or not unique, since
+// resolveGroup cannot resolve such a name.
+// ponytail: lists every group, department and cost center, once per import.
+// Filter on the tag instead if the list APIs gain a tag filter.
+func (r *TagResource) discoverAssignments(ctx context.Context, data *TagResourceModel, diags *diag.Diagnostics) {
+	tag := data.Name.ValueString()
+	groups, err := r.listGroups(ctx, "")
+	if err != nil {
+		diags.AddError("Client Error", fmt.Sprintf("Failed to discover tag assignments: %v", err))
 		return
 	}
+	nameCount := make(map[string]int, len(groups))
+	for _, g := range groups {
+		nameCount[g.GetName()]++
+	}
+	var names, idpIDs []string
+	for _, g := range groups {
+		if !slices.Contains(g.GetTags(), tag) {
+			continue
+		}
+		switch {
+		case g.GetName() != "" && nameCount[g.GetName()] == 1:
+			names = append(names, g.GetName())
+		case g.GetIdpId() != "":
+			idpIDs = append(idpIDs, g.GetIdpId())
+		default:
+			diags.AddWarning("Group Not Imported", fmt.Sprintf("Group %s has tag %q, but its name %q is empty or matches more than one group, and it has no identity-provider ID, so this resource cannot manage it.", g.GetId(), tag, g.GetName()))
+		}
+	}
+	data.GroupNames = stringSetOrNull(ctx, names, diags)
+	data.GroupIdpIds = stringSetOrNull(ctx, idpIDs, diags)
 
-	resp.Diagnostics.Append(resp.Identity.Set(ctx, TagIdentityModel{Name: data.Name})...)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	for _, k := range r.namedKinds() {
+		targets, err := k.listAll(ctx, "")
+		if err != nil {
+			diags.AddError("Client Error", fmt.Sprintf("Failed to discover tag assignments: %v", err))
+			return
+		}
+		var tagged []string
+		for _, t := range targets {
+			if slices.Contains(t.tags, tag) {
+				tagged = append(tagged, t.name)
+			}
+		}
+		*k.attr(data) = stringSetOrNull(ctx, tagged, diags)
+	}
 }
 
 // stringSetOrNull builds a set from values, returning a null set (rather than
@@ -748,8 +829,11 @@ func (r *TagResource) Delete(ctx context.Context, req resource.DeleteRequest, re
 	}
 }
 
+const importedKey = "imported"
+
 func (r *TagResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("name"), req, resp)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, importedKey, []byte("true"))...)
 }
 
 func (r *TagResource) IdentitySchema(ctx context.Context, req resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
