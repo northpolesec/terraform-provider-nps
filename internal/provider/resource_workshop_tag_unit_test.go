@@ -14,9 +14,12 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	tfresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"google.golang.org/grpc"
 
 	svcpb "buf.build/gen/go/northpolesec/workshop-api/grpc/go/workshop/v1/workshopv1grpc"
@@ -541,4 +544,103 @@ func TestTagCreateRollbackKeepsStateWhenTagSurvives(t *testing.T) {
 			}
 		})
 	}
+}
+
+// fakeTagDirectoryClient serves the tags, groups, departments and cost centers
+// that a tag import reads. An empty filter lists everything.
+type fakeTagDirectoryClient struct {
+	svcpb.WorkshopServiceClient
+
+	tags        []string
+	groups      []*apipb.Group
+	departments map[string][]string
+	costCenters map[string][]string
+}
+
+func (f *fakeTagDirectoryClient) ListTags(_ context.Context, in *apipb.ListTagsRequest, _ ...grpc.CallOption) (*apipb.ListTagsResponse, error) {
+	var tags []*apipb.TagStats
+	if name := filterValue(in.GetFilter(), "tag"); slices.Contains(f.tags, name) {
+		tags = append(tags, apipb.TagStats_builder{Tag: name}.Build())
+	}
+	return apipb.ListTagsResponse_builder{Tags: tags}.Build(), nil
+}
+
+func (f *fakeTagDirectoryClient) ListGroups(_ context.Context, in *apipb.ListGroupsRequest, _ ...grpc.CallOption) (*apipb.ListGroupsResponse, error) {
+	var groups []*apipb.Group
+	for _, g := range f.groups {
+		switch filter := in.GetFilter(); {
+		case filter == "",
+			strings.HasPrefix(filter, "name = ") && filterValue(filter, "name") == g.GetName(),
+			strings.HasPrefix(filter, "idp_id = ") && filterValue(filter, "idp_id") == g.GetIdpId():
+			groups = append(groups, g)
+		}
+	}
+	return apipb.ListGroupsResponse_builder{Groups: groups}.Build(), nil
+}
+
+// namedTargets returns the targets that match a `name = "..."` filter, or all
+// of them for an empty filter.
+func namedTargets(targets map[string][]string, filter string) map[string][]string {
+	if filter == "" {
+		return targets
+	}
+	name := filterValue(filter, "name")
+	if tags, ok := targets[name]; ok {
+		return map[string][]string{name: tags}
+	}
+	return nil
+}
+
+func (f *fakeTagDirectoryClient) ListDepartments(_ context.Context, in *apipb.ListDepartmentsRequest, _ ...grpc.CallOption) (*apipb.ListDepartmentsResponse, error) {
+	var out []*apipb.Department
+	for name, tags := range namedTargets(f.departments, in.GetFilter()) {
+		out = append(out, apipb.Department_builder{Name: name, Tags: tags}.Build())
+	}
+	return apipb.ListDepartmentsResponse_builder{Departments: out}.Build(), nil
+}
+
+func (f *fakeTagDirectoryClient) ListCostCenters(_ context.Context, in *apipb.ListCostCentersRequest, _ ...grpc.CallOption) (*apipb.ListCostCentersResponse, error) {
+	var out []*apipb.CostCenter
+	for name, tags := range namedTargets(f.costCenters, in.GetFilter()) {
+		out = append(out, apipb.CostCenter_builder{Name: name, Tags: tags}.Build())
+	}
+	return apipb.ListCostCentersResponse_builder{CostCenters: out}.Build(), nil
+}
+
+// TestTagImportFindsExistingAssignments checks that importing a tag that
+// Workshop already assigns to a group, a department and a cost center, with
+// config that lists them, plans only the import and no update. The import
+// step fails on any planned action other than a no-op import.
+func TestTagImportFindsExistingAssignments(t *testing.T) {
+	fake := &fakeTagDirectoryClient{
+		tags: []string{"prod"},
+		groups: []*apipb.Group{
+			apipb.Group_builder{Id: "group-1", Name: "Engineering", IdpId: "idp-1", Tags: []string{"laptops", "prod"}}.Build(),
+			apipb.Group_builder{Id: "group-2", Name: "Sales", IdpId: "idp-2", Tags: []string{"laptops"}}.Build(),
+		},
+		departments: map[string][]string{"Research": {"prod"}, "Finance": {}},
+		costCenters: map[string][]string{"CC-100": {"audit", "prod"}, "CC-200": {"audit"}},
+	}
+
+	tfresource.UnitTest(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
+			"nps": providerserver.NewProtocol6WithError(&fakeClientProvider{NPSProvider: &NPSProvider{version: "test"}, client: fake}),
+		},
+		Steps: []tfresource.TestStep{
+			{
+				ResourceName:    "nps_workshop_tag.prod",
+				ImportState:     true,
+				ImportStateKind: tfresource.ImportBlockWithID,
+				ImportStateId:   "prod",
+				Config: `
+resource "nps_workshop_tag" "prod" {
+  name              = "prod"
+  group_names       = ["Engineering"]
+  department_names  = ["Research"]
+  cost_center_names = ["CC-100"]
+}
+`,
+			},
+		},
+	})
 }
