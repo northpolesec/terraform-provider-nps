@@ -96,8 +96,8 @@ func (r *TagResource) Metadata(ctx context.Context, req resource.MetadataRequest
 
 func (r *TagResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description:         "The nps_workshop_tag resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the nps_workshop_tag_order resource. A tag that is not in the ordering will not apply to any host. Use nps_workshop_tag_order to enable a tag and set its precedence relative to other tags. When you import a tag, the provider reads every group, department and cost center that has the tag and writes them to state. After the import, the provider manages only the targets in your configuration.",
-		MarkdownDescription: "The `nps_workshop_tag` resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the `nps_workshop_tag_order` resource. A tag that is not in the ordering will not apply to any host. Use `nps_workshop_tag_order` to enable a tag and set its precedence relative to other tags. When you import a tag, the provider reads every group, department and cost center that has the tag and writes them to state. After the import, the provider manages only the targets in your configuration.",
+		Description:         "The nps_workshop_tag resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the nps_workshop_tag_order resource. A tag that is not in the ordering will not apply to any host. Use nps_workshop_tag_order to enable a tag and set its precedence relative to other tags. When you import a tag, the provider reads every group, department and cost center that has the tag and writes them to state. List all of them in your configuration. If the configuration omits one, the next apply removes the tag from it.",
+		MarkdownDescription: "The `nps_workshop_tag` resource manages tags and their assignment to directory groups, departments and cost centers. Creating a tag does not enable it: a tag has no effect until it is added to the tag ordering managed by the `nps_workshop_tag_order` resource. A tag that is not in the ordering will not apply to any host. Use `nps_workshop_tag_order` to enable a tag and set its precedence relative to other tags. When you import a tag, the provider reads every group, department and cost center that has the tag and writes them to state. List all of them in your configuration. If the configuration omits one, the next apply removes the tag from it.",
 
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
@@ -165,8 +165,7 @@ func modelGroupRefs(ctx context.Context, data TagResourceModel, diags *diag.Diag
 	return refs
 }
 
-// listGroups returns every group that matches filter. An empty filter
-// matches every group.
+// An empty filter lists every group.
 func (r *TagResource) listGroups(ctx context.Context, filter string) ([]*apipb.Group, error) {
 	groups, err := collectPages(func(page int) ([]*apipb.Group, bool, error) {
 		ret, err := r.client.ListGroups(ctx, apipb.ListGroupsRequest_builder{
@@ -302,8 +301,7 @@ func setStrings(ctx context.Context, s types.Set, diags *diag.Diagnostics) []str
 	return out
 }
 
-// listAll returns every target of the kind that matches filter. An empty
-// filter matches every target.
+// An empty filter lists every target of the kind.
 func (k namedKind) listAll(ctx context.Context, filter string) ([]namedTarget, error) {
 	targets, err := collectPages(func(page int) ([]namedTarget, bool, error) {
 		return k.list(ctx, filter, page)
@@ -831,8 +829,6 @@ func (r *TagResource) Delete(ctx context.Context, req resource.DeleteRequest, re
 	}
 }
 
-// importedKey marks private state that ImportState wrote, so the next Read
-// discovers the tag's assignments instead of reconciling an empty list.
 const importedKey = "imported"
 
 func (r *TagResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {

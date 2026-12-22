@@ -216,35 +216,47 @@ func (f *fakeNamedTagClient) record(kind string, targets map[string][]string, na
 	targets[name] = tags
 }
 
-func (f *fakeNamedTagClient) ListDepartments(ctx context.Context, in *apipb.ListDepartmentsRequest, _ ...grpc.CallOption) (*apipb.ListDepartmentsResponse, error) {
-	name, err := filterName(in.GetFilter())
+// namedTargets returns the targets that match a `name = "..."` filter, or
+// all of them for an empty filter.
+func namedTargets(targets map[string][]string, filter string) (map[string][]string, error) {
+	if filter == "" {
+		return targets, nil
+	}
+	name, err := filterName(filter)
 	if err != nil {
 		return nil, err
 	}
-	f.mu.Lock()
-	tags, ok := f.departments[name]
-	f.mu.Unlock()
-	f.meetOtherRead()
-	if !ok {
-		return apipb.ListDepartmentsResponse_builder{}.Build(), nil
+	if tags, ok := targets[name]; ok {
+		return map[string][]string{name: tags}, nil
 	}
-	return apipb.ListDepartmentsResponse_builder{
-		Departments: []*apipb.Department{apipb.Department_builder{Name: name, Tags: tags}.Build()},
-	}.Build(), nil
+	return nil, nil
+}
+
+func (f *fakeNamedTagClient) ListDepartments(ctx context.Context, in *apipb.ListDepartmentsRequest, _ ...grpc.CallOption) (*apipb.ListDepartmentsResponse, error) {
+	f.mu.Lock()
+	targets, err := namedTargets(f.departments, in.GetFilter())
+	var out []*apipb.Department
+	for name, tags := range targets {
+		out = append(out, apipb.Department_builder{Name: name, Tags: tags}.Build())
+	}
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	f.meetOtherRead()
+	return apipb.ListDepartmentsResponse_builder{Departments: out}.Build(), nil
 }
 
 func (f *fakeNamedTagClient) ListCostCenters(ctx context.Context, in *apipb.ListCostCentersRequest, _ ...grpc.CallOption) (*apipb.ListCostCentersResponse, error) {
-	name, err := filterName(in.GetFilter())
+	targets, err := namedTargets(f.costCenters, in.GetFilter())
 	if err != nil {
 		return nil, err
 	}
-	tags, ok := f.costCenters[name]
-	if !ok {
-		return apipb.ListCostCentersResponse_builder{}.Build(), nil
+	var out []*apipb.CostCenter
+	for name, tags := range targets {
+		out = append(out, apipb.CostCenter_builder{Name: name, Tags: tags}.Build())
 	}
-	return apipb.ListCostCentersResponse_builder{
-		CostCenters: []*apipb.CostCenter{apipb.CostCenter_builder{Name: name, Tags: tags}.Build()},
-	}.Build(), nil
+	return apipb.ListCostCentersResponse_builder{CostCenters: out}.Build(), nil
 }
 
 func (f *fakeNamedTagClient) ListTags(ctx context.Context, in *apipb.ListTagsRequest, _ ...grpc.CallOption) (*apipb.ListTagsResponse, error) {
@@ -546,23 +558,12 @@ func TestTagCreateRollbackKeepsStateWhenTagSurvives(t *testing.T) {
 	}
 }
 
-// fakeTagDirectoryClient serves the tags, groups, departments and cost centers
-// that a tag import reads. An empty filter lists everything.
+// fakeTagDirectoryClient adds groups to fakeNamedTagClient. An empty group
+// filter lists every group.
 type fakeTagDirectoryClient struct {
-	svcpb.WorkshopServiceClient
+	fakeNamedTagClient
 
-	tags        []string
-	groups      []*apipb.Group
-	departments map[string][]string
-	costCenters map[string][]string
-}
-
-func (f *fakeTagDirectoryClient) ListTags(_ context.Context, in *apipb.ListTagsRequest, _ ...grpc.CallOption) (*apipb.ListTagsResponse, error) {
-	var tags []*apipb.TagStats
-	if name := filterValue(in.GetFilter(), "tag"); slices.Contains(f.tags, name) {
-		tags = append(tags, apipb.TagStats_builder{Tag: name}.Build())
-	}
-	return apipb.ListTagsResponse_builder{Tags: tags}.Build(), nil
+	groups []*apipb.Group
 }
 
 func (f *fakeTagDirectoryClient) ListGroups(_ context.Context, in *apipb.ListGroupsRequest, _ ...grpc.CallOption) (*apipb.ListGroupsResponse, error) {
@@ -578,48 +579,20 @@ func (f *fakeTagDirectoryClient) ListGroups(_ context.Context, in *apipb.ListGro
 	return apipb.ListGroupsResponse_builder{Groups: groups}.Build(), nil
 }
 
-// namedTargets returns the targets that match a `name = "..."` filter, or all
-// of them for an empty filter.
-func namedTargets(targets map[string][]string, filter string) map[string][]string {
-	if filter == "" {
-		return targets
-	}
-	name := filterValue(filter, "name")
-	if tags, ok := targets[name]; ok {
-		return map[string][]string{name: tags}
-	}
-	return nil
-}
-
-func (f *fakeTagDirectoryClient) ListDepartments(_ context.Context, in *apipb.ListDepartmentsRequest, _ ...grpc.CallOption) (*apipb.ListDepartmentsResponse, error) {
-	var out []*apipb.Department
-	for name, tags := range namedTargets(f.departments, in.GetFilter()) {
-		out = append(out, apipb.Department_builder{Name: name, Tags: tags}.Build())
-	}
-	return apipb.ListDepartmentsResponse_builder{Departments: out}.Build(), nil
-}
-
-func (f *fakeTagDirectoryClient) ListCostCenters(_ context.Context, in *apipb.ListCostCentersRequest, _ ...grpc.CallOption) (*apipb.ListCostCentersResponse, error) {
-	var out []*apipb.CostCenter
-	for name, tags := range namedTargets(f.costCenters, in.GetFilter()) {
-		out = append(out, apipb.CostCenter_builder{Name: name, Tags: tags}.Build())
-	}
-	return apipb.ListCostCentersResponse_builder{CostCenters: out}.Build(), nil
-}
-
 // TestTagImportFindsExistingAssignments checks that importing a tag that
 // Workshop already assigns to a group, a department and a cost center, with
 // config that lists them, plans only the import and no update. The import
 // step fails on any planned action other than a no-op import.
 func TestTagImportFindsExistingAssignments(t *testing.T) {
 	fake := &fakeTagDirectoryClient{
-		tags: []string{"prod"},
+		fakeNamedTagClient: fakeNamedTagClient{
+			departments: map[string][]string{"Research": {"prod"}, "Finance": {}},
+			costCenters: map[string][]string{"CC-100": {"audit", "prod"}, "CC-200": {"audit"}},
+		},
 		groups: []*apipb.Group{
 			apipb.Group_builder{Id: "group-1", Name: "Engineering", IdpId: "idp-1", Tags: []string{"laptops", "prod"}}.Build(),
 			apipb.Group_builder{Id: "group-2", Name: "Sales", IdpId: "idp-2", Tags: []string{"laptops"}}.Build(),
 		},
-		departments: map[string][]string{"Research": {"prod"}, "Finance": {}},
-		costCenters: map[string][]string{"CC-100": {"audit", "prod"}, "CC-200": {"audit"}},
 	}
 
 	tfresource.UnitTest(t, tfresource.TestCase{
