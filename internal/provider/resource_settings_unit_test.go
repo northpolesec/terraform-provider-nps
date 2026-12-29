@@ -3,6 +3,8 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -422,6 +424,46 @@ func TestAPIKeyCIDREnabledHasFalseDefault(t *testing.T) {
 	attribute.Default.DefaultBool(ctx, defaults.BoolRequest{}, dResp)
 	if dResp.PlanValue.ValueBool() {
 		t.Errorf("enabled default: got %v, want false", dResp.PlanValue)
+	}
+}
+
+func TestAPIKeyCIDRAllowedCIDRsSizeValidator(t *testing.T) {
+	ctx := context.Background()
+	var sResp resource.SchemaResponse
+	(&APIKeyCIDRSettingsResource{}).Schema(ctx, resource.SchemaRequest{}, &sResp)
+
+	attribute, ok := sResp.Schema.Attributes["allowed_cidrs"].(schema.ListAttribute)
+	if !ok {
+		t.Fatal("allowed_cidrs is not a ListAttribute")
+	}
+
+	cidrs := func(n int) types.List {
+		elems := make([]attr.Value, 0, n)
+		for i := range n {
+			elems = append(elems, types.StringValue(fmt.Sprintf("10.%d.%d.0/24", i/256, i%256)))
+		}
+		return types.ListValueMust(types.StringType, elems)
+	}
+	validate := func(list types.List) diag.Diagnostics {
+		var diags diag.Diagnostics
+		for _, v := range attribute.Validators {
+			vResp := &validator.ListResponse{}
+			v.ValidateList(ctx, validator.ListRequest{ConfigValue: list}, vResp)
+			diags.Append(vResp.Diagnostics...)
+		}
+		return diags
+	}
+
+	if diags := validate(cidrs(256)); diags.HasError() {
+		t.Errorf("256 allowed_cidrs should be accepted: %v", diags)
+	}
+	diags := validate(cidrs(257))
+	if diags.ErrorsCount() != 1 {
+		t.Fatalf("257 allowed_cidrs: got %d errors, want 1 size error: %v", diags.ErrorsCount(), diags)
+	}
+	const want = "list must contain at most 256 elements, got: 257"
+	if got := diags.Errors()[0].Detail(); !strings.Contains(got, want) {
+		t.Errorf("257 allowed_cidrs: got error %q, want it to contain %q", got, want)
 	}
 }
 
