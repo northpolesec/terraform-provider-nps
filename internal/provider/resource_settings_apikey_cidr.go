@@ -65,9 +65,9 @@ func (r *APIKeyCIDRSettingsResource) Schema(ctx context.Context, req resource.Sc
 			"allowed_cidrs": schema.ListAttribute{
 				Optional:            true,
 				ElementType:         types.StringType,
-				MarkdownDescription: "CIDR ranges allowed to use API keys (e.g. `10.0.0.0/8`). Empty means unrestricted. Maximum 25 entries.",
+				MarkdownDescription: "CIDR ranges allowed to use API keys (e.g. `10.0.0.0/8`). Empty means unrestricted. Maximum 256 entries.",
 				Validators: []validator.List{
-					listvalidator.SizeAtMost(25),
+					listvalidator.SizeAtMost(256),
 					listvalidator.ValueStringsAre(cidrValidator{}),
 				},
 			},
