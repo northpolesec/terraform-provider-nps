@@ -2,10 +2,10 @@ buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.12-202608252041
 buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.12-20260825204119-511051f7f437.2/go.mod h1:TCt1lluMFnctISJXvkIQ4x3ABrPuUKCWKyjKdkJNBpw=
 buf.build/gen/go/northpolesec/protos/protocolbuffers/go v1.36.12-20261215025259-deebf32f2551.2 h1:5VpRvTC77vYlFp4FLHDS0CkNTFQmDcTEZ7NmQQfNdu4=
 buf.build/gen/go/northpolesec/protos/protocolbuffers/go v1.36.12-20261215025259-deebf32f2551.2/go.mod h1:zG4BsQXlYqt56Eo/qMDy6CSMr2qSsUIoqaCqPOqPnyI=
-buf.build/gen/go/northpolesec/workshop-api/grpc/go v1.6.2-20261229185641-ec7a3c2a057b.1 h1:rKIjCHn5DrjSpUkEbtKEm6nLzGmiaxIKnyqrsXypJQs=
-buf.build/gen/go/northpolesec/workshop-api/grpc/go v1.6.2-20261229185641-ec7a3c2a057b.1/go.mod h1:xyiHToCX9hPYx3TLyB31FSQOH9ddbjn/r25ycsADK1w=
-buf.build/gen/go/northpolesec/workshop-api/protocolbuffers/go v1.36.12-20261229185641-ec7a3c2a057b.2 h1:8Kqw2Q5F8w18Xa70/92l7t4iJq1fTeW4iPj7AFvxN9g=
-buf.build/gen/go/northpolesec/workshop-api/protocolbuffers/go v1.36.12-20261229185641-ec7a3c2a057b.2/go.mod h1:C/st9RaW9efS/q3BSnMzxPtPZ3uPwqWmOeO4VIvqdss=
+buf.build/gen/go/northpolesec/workshop-api/grpc/go v1.6.2-20261230170509-d4aa4cc4c7c7.1 h1:EM+y2rt8/urDHdbfNxvm6pxB60SuVcSDcZbKM4VbmwA=
+buf.build/gen/go/northpolesec/workshop-api/grpc/go v1.6.2-20261230170509-d4aa4cc4c7c7.1/go.mod h1:L0TCkJqeUFQL+KTyjJWZVBYNiqwBuby/Rzc+IJFx4Dk=
+buf.build/gen/go/northpolesec/workshop-api/protocolbuffers/go v1.36.12-20261230170509-d4aa4cc4c7c7.2 h1:cyXb0FDNyWzlTmQDW3KWEAvFmfi+0SRgPW+KUhGhqeI=
+buf.build/gen/go/northpolesec/workshop-api/protocolbuffers/go v1.36.12-20261230170509-d4aa4cc4c7c7.2/go.mod h1:C/st9RaW9efS/q3BSnMzxPtPZ3uPwqWmOeO4VIvqdss=
 dario.cat/mergo v1.0.0 h1:AGCNq9Evsj31mOgNPcLyXc+4PNABt905YmuqPYYpBWk=
 dario.cat/mergo v1.0.0/go.mod h1:uNxQE+84aUszobStD9th8a29P2fMDhsBdgRYvZOxGmk=
 github.com/Microsoft/go-winio v0.6.2 h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY=

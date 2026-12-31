@@ -19,6 +19,7 @@ resource "nps_workshop_sync_settings" "dev_settings" {
 
   executable_integrity_policy          = "ENFORCE"
   disable_executable_integrity_recheck = false
+  enable_standalone_password_fallback  = false
 
   linux_process_overrides = [{
     type              = "BINARY_PATH"

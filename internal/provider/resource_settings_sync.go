@@ -66,6 +66,7 @@ type SyncSettingsResourceModel struct {
 	LinuxProcessOverrides             types.List   `tfsdk:"linux_process_overrides"`
 	ExecutableIntegrityPolicy         types.String `tfsdk:"executable_integrity_policy"`
 	DisableExecutableIntegrityRecheck types.Bool   `tfsdk:"disable_executable_integrity_recheck"`
+	EnableStandalonePasswordFallback  types.Bool   `tfsdk:"enable_standalone_password_fallback"`
 
 	BlockDialog                   *SyncSettingsBlockDialogModel            `tfsdk:"block_dialog"`
 	RemovableMediaMessages        *SyncSettingsRemovableMediaMessagesModel `tfsdk:"removable_media_messages"`
@@ -285,6 +286,10 @@ func (r *SyncSettingsResource) Schema(ctx context.Context, req resource.SchemaRe
 			},
 			"disable_executable_integrity_recheck": schema.BoolAttribute{
 				Description: "Skip the content recheck before Santa reuses a cached allow for executables whose signatures the kernel does not enforce. Omit to leave unmanaged.",
+				Optional:    true,
+			},
+			"enable_standalone_password_fallback": schema.BoolAttribute{
+				Description: "In Standalone mode, set true to allow password approval when Touch ID is unavailable. Set false to require Touch ID or a security key. Omit to leave this setting unmanaged by the tag. Requires Santa 2027.1 or later.",
 				Optional:    true,
 			},
 			"process_overrides":       syncProcessOverridesSchema(false),
@@ -1089,6 +1094,7 @@ func syncSettingsModelToProto(ctx context.Context, m *SyncSettingsResourceModel)
 	b := apipb.SyncSettings_builder{
 		Tag:                                     m.Tag.ValueString(),
 		DisableExecutableIntegrityRecheck:       tfBoolToPtr(m.DisableExecutableIntegrityRecheck),
+		EnableStandalonePasswordFallback:        tfBoolToPtr(m.EnableStandalonePasswordFallback),
 		BatchSize:                               tfInt64ToUint32Ptr(m.BatchSize),
 		EnableTransitiveRules:                   tfBoolToPtr(m.EnableTransitiveRules),
 		EnableAllEventUpload:                    tfBoolToPtr(m.EnableAllEventUpload),
@@ -1277,6 +1283,7 @@ func syncSettingsProtoToModel(ctx context.Context, ss *apipb.SyncSettings) (Sync
 	m := SyncSettingsResourceModel{
 		Tag:                               types.StringValue(ss.GetTag()),
 		DisableExecutableIntegrityRecheck: boolPtrToTF(ss.DisableExecutableIntegrityRecheck),
+		EnableStandalonePasswordFallback:  boolPtrToTF(ss.EnableStandalonePasswordFallback),
 		BatchSize:                         uint32PtrToTFInt64(ss.BatchSize),
 		EnableTransitiveRules:             boolPtrToTF(ss.EnableTransitiveRules),
 		EnableAllEventUpload:              boolPtrToTF(ss.EnableAllEventUpload),
