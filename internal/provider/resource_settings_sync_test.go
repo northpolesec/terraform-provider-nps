@@ -93,13 +93,16 @@ func TestSyncSettingsBlockDialogConverges(t *testing.T) {
 	mediaFields := []string{"banned_message", "remount_message"}
 	var steps []resource.TestStep
 	for _, tc := range []struct {
-		dialog    map[string]string
-		media     map[string]string
-		integrity string
-		recheck   *bool
-		linuxPath *string
-		prefixed  bool
+		dialog           map[string]string
+		media            map[string]string
+		integrity        string
+		recheck          *bool
+		passwordFallback *bool
+		linuxPath        *string
+		prefixed         bool
 	}{
+		{passwordFallback: proto.Bool(true)},
+		{passwordFallback: proto.Bool(false)},
 		{},
 		{dialog: map[string]string{"banned_message": "Blocked"}, media: map[string]string{"banned_message": "Media blocked"}, integrity: "ENFORCE", recheck: proto.Bool(false), linuxPath: proto.String("/usr/bin/tool")},
 		{dialog: map[string]string{"unknown_message": "Unknown binary"}, media: map[string]string{"remount_message": "Read only"}, integrity: "EXECUTABLE_INTEGRITY_POLICY_REPORT", recheck: proto.Bool(true), linuxPath: proto.String("")},
@@ -133,6 +136,12 @@ func TestSyncSettingsBlockDialogConverges(t *testing.T) {
 		if tc.recheck != nil {
 			fmt.Fprintf(&config, "disable_executable_integrity_recheck = %t\n", *tc.recheck)
 			checks = append(checks, resource.TestCheckResourceAttr(address, "disable_executable_integrity_recheck", fmt.Sprint(*tc.recheck)))
+		}
+		if tc.passwordFallback != nil {
+			fmt.Fprintf(&config, "enable_standalone_password_fallback = %t\n", *tc.passwordFallback)
+			checks = append(checks, resource.TestCheckResourceAttr(address, "enable_standalone_password_fallback", fmt.Sprint(*tc.passwordFallback)))
+		} else {
+			checks = append(checks, resource.TestCheckNoResourceAttr(address, "enable_standalone_password_fallback"))
 		}
 		if tc.linuxPath != nil {
 			if *tc.linuxPath == "" {
@@ -183,6 +192,9 @@ func TestSyncSettingsBlockDialogConverges(t *testing.T) {
 			if ss.HasDisableExecutableIntegrityRecheck() != (tc.recheck != nil) || (tc.recheck != nil && ss.GetDisableExecutableIntegrityRecheck() != *tc.recheck) {
 				return fmt.Errorf("Workshop recheck = %v (present %v), want %v", ss.GetDisableExecutableIntegrityRecheck(), ss.HasDisableExecutableIntegrityRecheck(), tc.recheck)
 			}
+			if ss.HasEnableStandalonePasswordFallback() != (tc.passwordFallback != nil) || (tc.passwordFallback != nil && ss.GetEnableStandalonePasswordFallback() != *tc.passwordFallback) {
+				return fmt.Errorf("Workshop password fallback = %v (present %v), want %v (present %v)", ss.GetEnableStandalonePasswordFallback(), ss.HasEnableStandalonePasswordFallback(), tc.passwordFallback != nil && *tc.passwordFallback, tc.passwordFallback != nil)
+			}
 			if ss.HasLinuxProcessOverrides() != (tc.linuxPath != nil) {
 				return fmt.Errorf("Workshop Linux overrides presence = %v, want %v", ss.HasLinuxProcessOverrides(), tc.linuxPath != nil)
 			}
@@ -197,6 +209,15 @@ func TestSyncSettingsBlockDialogConverges(t *testing.T) {
 			return nil
 		})
 		steps = append(steps, resource.TestStep{Config: config.String(), Check: resource.ComposeAggregateTestCheckFunc(checks...)})
+		if tc.passwordFallback != nil {
+			steps = append(steps, resource.TestStep{
+				ResourceName:                         address,
+				ImportState:                          true,
+				ImportStateId:                        "dialog-test",
+				ImportStateVerify:                    true,
+				ImportStateVerifyIdentifierAttribute: "tag",
+			})
+		}
 	}
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
