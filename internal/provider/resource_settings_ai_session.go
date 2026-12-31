@@ -227,14 +227,12 @@ func aiSessionTaggingToTF(t apipb.AISessionTagging) types.Bool {
 	}
 }
 
-// checkAISessionTaggingSupported adds an error if the plan sets tagging_enabled
-// but the server reports no value for it after the write.
 func checkAISessionTaggingSupported(plan, server AISessionSettingsResourceModel, diags *diag.Diagnostics) {
 	if tfBoolToPtr(plan.TaggingEnabled) != nil && server.TaggingEnabled.IsNull() {
 		diags.AddAttributeError(
 			path.Root("tagging_enabled"),
 			"Workshop Upgrade Required",
-			"This Workshop version does not support tagging_enabled. Upgrade Workshop, or remove tagging_enabled from the configuration.",
+			"This Workshop version does not support tagging_enabled. Upgrade Workshop, or remove tagging_enabled from the configuration. If this apply also changed text_enabled, Workshop saved that change.",
 		)
 	}
 }
