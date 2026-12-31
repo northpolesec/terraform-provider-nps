@@ -94,7 +94,7 @@ resource "nps_workshop_sync_settings" "dev_settings" {
 - `client_mode` (String) Santa client mode for hosts in this tag. One of: `MONITOR`, `LOCKDOWN`, `STANDALONE`.
 - `disable_executable_integrity_recheck` (Boolean) Skip the content recheck before Santa reuses a cached allow for executables whose signatures the kernel does not enforce. Omit to leave unmanaged.
 - `enable_all_event_upload` (Boolean) Whether hosts upload every execution event rather than only blocked and unknown ones.
-- `enable_standalone_password_fallback` (Boolean) In Standalone mode, set true to allow password approval when Touch ID is unavailable. Set false to require Touch ID or a security key. Omit to leave this setting unmanaged by the tag. Requires Santa 2027.1 or later.
+- `enable_standalone_password_fallback` (Boolean) In Standalone mode, set true to allow password approval, for example when Touch ID is unavailable. Set false to require Touch ID or, if the rule allows it, a security key. Omit to leave this setting unmanaged by the tag. Requires Santa 2027.1 or later.
 - `enable_transitive_rules` (Boolean) Whether transitive rule creation is enabled.
 - `encrypted_removable_media_policy` (Block, Optional) Override removable-media policy for encrypted volumes. If unset, encrypted volumes follow removable_media_policy. (see [below for nested schema](#nestedblock--encrypted_removable_media_policy))
 - `executable_integrity_policy` (String) Executable integrity policy for Santa sync v2. One of: ENFORCE, REPORT, IGNORE. The EXECUTABLE_INTEGRITY_POLICY_-prefixed aliases are accepted. Omit to leave unmanaged.

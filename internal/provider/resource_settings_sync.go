@@ -289,7 +289,7 @@ func (r *SyncSettingsResource) Schema(ctx context.Context, req resource.SchemaRe
 				Optional:    true,
 			},
 			"enable_standalone_password_fallback": schema.BoolAttribute{
-				Description: "In Standalone mode, set true to allow password approval when Touch ID is unavailable. Set false to require Touch ID or a security key. Omit to leave this setting unmanaged by the tag. Requires Santa 2027.1 or later.",
+				Description: "In Standalone mode, set true to allow password approval, for example when Touch ID is unavailable. Set false to require Touch ID or, if the rule allows it, a security key. Omit to leave this setting unmanaged by the tag. Requires Santa 2027.1 or later.",
 				Optional:    true,
 			},
 			"process_overrides":       syncProcessOverridesSchema(false),
