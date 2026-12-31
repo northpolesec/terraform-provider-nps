@@ -1,0 +1,1 @@
+terraform import nps_workshop_settings_ai_session.settings ai_session_settings
